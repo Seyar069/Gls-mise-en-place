@@ -1,0 +1,65 @@
+rules_version = '2';
+// GLS Mise en Place — Règles de sécurité Firestore — Créé par Mehrez
+// - Tout utilisateur doit être connecté (authentification anonyme automatique, aucun compte à créer).
+// - Les administrateurs portent le custom claim « admin » (attribué par /api/admin après vérification du code PIN).
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function connecte() { return request.auth != null; }
+    function estAdmin() { return connecte() && request.auth.token.admin == true; }
+    function config() { return get(/databases/$(database)/documents/config/app).data; }
+    function modifAutorisee() {
+      return estAdmin() || (connecte() && !(exists(/databases/$(database)/documents/config/app) && config().restrictionModif == true));
+    }
+    function texte(v, max) { return v is string && v.size() <= max; }
+
+    function quaiValide(d) {
+      return d.keys().hasOnly(['numero', 'type', 'transporteur', 'numeroCaisse', 'immatriculation', 'commentaire', 'auteur', 'majLe', 'derniereAction'])
+        && (d.type == null || d.type in ['semi', 'caisse', 'prechargee'])
+        && texte(d.transporteur, 40) && texte(d.numeroCaisse, 30) && texte(d.immatriculation, 20)
+        && texte(d.commentaire, 200) && texte(d.auteur, 30)
+        && d.majLe == request.time;
+    }
+
+    // Un document par quai
+    match /quais/{quaiId} {
+      allow read: if connecte();
+      allow update: if modifAutorisee()
+        && quaiValide(request.resource.data)
+        && request.resource.data.numero == resource.data.numero
+        && request.resource.data.derniereAction.le == request.time
+        && request.resource.data.derniereAction.type in ['envoi', 'modification', 'liberation'];
+      allow create: if estAdmin() && quaiValide(request.resource.data) && request.resource.data.numero is int;
+      allow delete: if estAdmin();
+    }
+
+    // Historique : ajout seulement (jamais modifié ni effacé par un utilisateur simple)
+    match /historique/{id} {
+      allow read: if connecte();
+      allow create: if modifAutorisee()
+        && request.resource.data.le == request.time
+        && texte(request.resource.data.auteur, 30)
+        && texte(request.resource.data.ancienneValeur, 300)
+        && texte(request.resource.data.nouvelleValeur, 300);
+      allow update: if false;
+      allow delete: if estAdmin();
+    }
+
+    // Abonnements push : l'identifiant du document est le token FCM de l'appareil
+    match /appareils/{token} {
+      allow read: if false;
+      allow create, update: if connecte() && request.resource.data.token == token && token.size() < 4096;
+      allow delete: if connecte();
+    }
+
+    // Configuration (transporteurs, restriction)
+    match /config/{doc} {
+      allow read: if connecte();
+      allow write: if estAdmin();
+    }
+
+    // Réservé au serveur (SDK Admin) : code PIN, anti-doublons
+    match /secrets/{doc} { allow read, write: if false; }
+    match /envois/{doc} { allow read, write: if false; }
+  }
+}

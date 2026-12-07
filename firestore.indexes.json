@@ -1,0 +1,9 @@
+{
+  "indexes": [
+    { "collectionGroup": "historique", "queryScope": "COLLECTION",
+      "fields": [ { "fieldPath": "quai", "order": "ASCENDING" }, { "fieldPath": "le", "order": "DESCENDING" } ] },
+    { "collectionGroup": "historique", "queryScope": "COLLECTION",
+      "fields": [ { "fieldPath": "transporteur", "order": "ASCENDING" }, { "fieldPath": "le", "order": "DESCENDING" } ] }
+  ],
+  "fieldOverrides": []
+}
