@@ -147,7 +147,7 @@ export default function App() {
             <BanniereNotifications actives={notifsActives} chargement={chargementNotif}
               onActiver={() => activerNotifs().then(() => message('Notifications activées.', 'succes')).catch((e) => message(e.message, 'erreur'))} />
             {lectureSeule && <p className="rounded-xl bg-amber-100 border border-amber-300 p-3 font-semibold">🔒 Consultation seule : l'administrateur a restreint les modifications.</p>}
-            <Filtres filtre={filtre} setFiltre={setFiltre} recherche={recherche} setRecherche={setRecherche}
+            <Filtres quais={quais} onOuvrir={ouvrir} filtre={filtre} setFiltre={setFiltre} recherche={recherche} setRecherche={setRecherche}
               transporteur={transporteur} setTransporteur={setTransporteur} transporteurs={tousTransporteurs} compteurs={compteurs} />
             {erreurBase || (lent && quais.length === 0) ? (
               <div className="rounded-2xl bg-red-50 border-2 border-red-300 p-4 space-y-2">
