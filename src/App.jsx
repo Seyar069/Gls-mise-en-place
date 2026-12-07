@@ -36,6 +36,9 @@ export default function App() {
   const [chargementNotif, setChargementNotif] = useState(false)
   const [accueil, setAccueil] = useState(() => !prefs.get('accueilVu', false))
   const premierChargement = useRef(true)
+  const [erreurBase, setErreurBase] = useState(null)
+  const [lent, setLent] = useState(false)
+  useEffect(() => { const t = setTimeout(() => setLent(true), 12000); return () => clearTimeout(t) }, [])
 
   const message = useCallback((texte, genre = 'info', quaiId = null) => {
     const id = Math.random().toString(36).slice(2)
@@ -49,7 +52,8 @@ export default function App() {
     store.demarrer().then(({ admin }) => {
       setAdmin(admin); setPret(true)
       stopQ = store.ecouterQuais(({ quais, depuisCache, enAttente, changements, erreur }) => {
-        if (erreur) { message(`Erreur de synchronisation : ${erreur}`, 'erreur'); return }
+        if (erreur) { setErreurBase(erreur); return }
+        if (!depuisCache) setErreurBase(null)
         setQuais(quais)
         setConnexion((c) => ({ ...c, depuisCache, enAttente }))
         if (!premierChargement.current && changements?.length) {
@@ -67,7 +71,7 @@ export default function App() {
       })
       stopC = store.ecouterConfig(setConfig)
       store.rafraichirAbonnement()
-    }).catch((e) => { message(`Impossible de démarrer : ${e.message}`, 'erreur'); setPret(true) })
+    }).catch((e) => { setErreurBase(`Connexion impossible : ${e.code || ''} ${e.message}`); setPret(true) })
     return () => { stopQ?.(); stopC?.() }
   }, [message])
 
@@ -145,7 +149,19 @@ export default function App() {
             {lectureSeule && <p className="rounded-xl bg-amber-100 border border-amber-300 p-3 font-semibold">🔒 Consultation seule : l'administrateur a restreint les modifications.</p>}
             <Filtres filtre={filtre} setFiltre={setFiltre} recherche={recherche} setRecherche={setRecherche}
               transporteur={transporteur} setTransporteur={setTransporteur} transporteurs={tousTransporteurs} compteurs={compteurs} />
-            {!pret || (quais.length === 0 && connexion.depuisCache) ? (
+            {erreurBase || (lent && quais.length === 0) ? (
+              <div className="rounded-2xl bg-red-50 border-2 border-red-300 p-4 space-y-2">
+                <p className="font-extrabold text-red-700 text-lg">Les quais ne peuvent pas être chargés.</p>
+                {erreurBase && <p className="text-sm font-mono break-words bg-white rounded-lg p-2">{erreurBase}</p>}
+                <p className="text-sm">Vérifiez dans la console Firebase :</p>
+                <ul className="text-sm list-disc ml-5">
+                  <li>Authentication → Mode de connexion → <b>Anonyme</b> activé</li>
+                  <li>Firestore Database <b>créée</b> et <b>règles publiées</b></li>
+                  <li>Authentication → Paramètres → Domaines autorisés : ce site ajouté</li>
+                  <li>Vercel : variable <b>FIREBASE_SERVICE_ACCOUNT</b> renseignée</li>
+                </ul>
+              </div>
+            ) : !pret || (quais.length === 0 && connexion.depuisCache) ? (
               <p className="text-center text-slate-500 py-16 text-lg">Chargement des quais…</p>
             ) : quaisAffiches.length === 0 ? (
               <p className="text-center text-slate-500 py-16 text-lg">Aucun quai ne correspond.</p>
