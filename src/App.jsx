@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import store from './data/index.js'
 import { TRANSPORTEURS_PAR_DEFAUT, QUAIS_PAR_DEFAUT, TYPES } from './lib/constantes.js'
 import { prefs } from './lib/prefs.js'
+import { texteMiseEnPlace } from './lib/format.js'
 import Entete from './components/Entete.jsx'
 import PiedDePage from './components/PiedDePage.jsx'
 import QuaiCarte from './components/QuaiCarte.jsx'
@@ -145,6 +146,19 @@ export default function App() {
   const quaiCourant = quais.find((q) => q.id === String(quaiOuvert) || String(q.numero) === String(quaiOuvert))
   const lectureSeule = Boolean(config?.restrictionModif) && !admin
 
+  // Partage de la liste au format SMS / WhatsApp
+  async function partagerListe() {
+    const texte = texteMiseEnPlace(quais)
+    try {
+      if (navigator.share) { await navigator.share({ title: 'Mise en place', text: texte }); return }
+      await navigator.clipboard.writeText(texte); message('Liste copiée : collez-la dans votre message.', 'succes')
+    } catch (e) {
+      if (e?.name === 'AbortError') return
+      try { await navigator.clipboard.writeText(texte); message('Liste copiée : collez-la dans votre message.', 'succes') }
+      catch { message("Impossible de copier la liste sur cet appareil.", 'erreur') }
+    }
+  }
+
   return (
     <div className="min-h-dvh flex flex-col">
       <Entete connexion={connexion} admin={admin} modeDemo={store.mode === 'demo'} />
@@ -174,9 +188,15 @@ export default function App() {
             ) : quaisAffiches.length === 0 ? (
               <p className="text-center text-slate-500 py-16 text-lg">Aucun quai ne correspond.</p>
             ) : (
+              <>
+              <button type="button" onClick={partagerListe}
+                className="w-full min-h-14 rounded-2xl bg-ardoise text-white font-bold text-lg shadow-md active:opacity-90">
+                📋 Partager la liste de mise en place
+              </button>
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3">
                 {quaisAffiches.map((q) => <QuaiCarte key={q.id} quai={q} onOuvrir={ouvrir} flash={!!flashs[q.id]} />)}
               </div>
+              </>
             )}
           </>
         )}

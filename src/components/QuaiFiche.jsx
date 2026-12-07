@@ -39,9 +39,6 @@ export default function QuaiFiche({ quai, transporteurs, lectureSeule, admin, on
   function valider() {
     const e = {}
     if (!f.type) e.type = "Choisissez le type d'unité."
-    if (!f.transporteur.trim()) e.transporteur = 'Choisissez ou saisissez le transporteur.'
-    if ((f.type === 'caisse' || f.type === 'prechargee') && !f.numeroCaisse.trim()) e.numeroCaisse = 'Le numéro de caisse est obligatoire pour une caisse mobile.'
-    if (f.type === 'semi' && !f.immatriculation.trim()) e.immatriculation = "L'immatriculation est obligatoire pour une semi-remorque."
     if (!initiales.trim()) e.initiales = 'Indiquez votre nom ou vos initiales.'
     setErreurs(e)
     return Object.keys(e).length === 0
@@ -124,7 +121,7 @@ export default function QuaiFiche({ quai, transporteurs, lectureSeule, admin, on
           {erreurs.type && <Erreur>{erreurs.type}</Erreur>}
         </Champ>
 
-        <Champ libelle="Transporteur" requis>
+        <Champ libelle="Transporteur">
           <select className={classeSaisie} value={valeurSelect}
             onChange={(e) => { if (e.target.value === AUTRE) { setAutre(true); maj('transporteur', '') } else { setAutre(false); maj('transporteur', e.target.value) } }}>
             <option value="">— Choisir —</option>
@@ -137,15 +134,14 @@ export default function QuaiFiche({ quai, transporteurs, lectureSeule, admin, on
         </Champ>
 
         {(f.type === 'semi') && (
-          <Champ libelle="Immatriculation du semi-remorque" requis>
+          <Champ libelle="Immatriculation du semi-remorque">
             <input className={`${classeSaisie} font-mono uppercase`} placeholder="AB-123-CD" value={f.immatriculation}
               autoCapitalize="characters" autoComplete="off" onChange={(e) => maj('immatriculation', normaliserImmat(e.target.value))} />
             {erreurs.immatriculation && <Erreur>{erreurs.immatriculation}</Erreur>}
           </Champ>
         )}
 
-        <Champ libelle="Numéro de caisse" requis={f.type === 'caisse' || f.type === 'prechargee'}
-          aide={f.type === 'semi' ? 'Facultatif pour une semi-remorque.' : null}>
+        <Champ libelle="Numéro de caisse">
           <input className={classeSaisie} placeholder="12347" value={f.numeroCaisse} inputMode="text" autoComplete="off"
             onChange={(e) => maj('numeroCaisse', e.target.value.toUpperCase().slice(0, 30))} />
           {erreurs.numeroCaisse && <Erreur>{erreurs.numeroCaisse}</Erreur>}

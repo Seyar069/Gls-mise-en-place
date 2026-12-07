@@ -62,3 +62,15 @@ export function dateCourte(v) {
   if (d.toDateString() === new Date().toDateString()) return heure(d)
   return `${d.toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit' })} ${heure(d)}`
 }
+
+// Texte de la mise en place, au format du groupe de messages (« 26 INTREX », « 27 Caisse »…)
+export function texteMiseEnPlace(quais) {
+  const d = new Date()
+  const lignes = quais.map((q) => {
+    if (!q.type) return `${q.numero}  Libre`
+    const unite = q.type === 'caisse' ? 'Caisse' : q.type === 'prechargee' ? 'Caisse préchargée' : ''
+    const infos = [unite, q.transporteur, q.numeroCaisse, q.immatriculation, q.commentaire && `(${q.commentaire})`].filter(Boolean)
+    return `${q.numero}  ${infos.join(' ') || 'Semi'}`
+  })
+  return [`Mise en place du ${d.toLocaleDateString('fr-FR')} à ${heure(d)}`, '', ...lignes].join('\n')
+}
