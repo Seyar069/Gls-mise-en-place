@@ -1,7 +1,7 @@
 // GLS Mise en Place — application principale — Créé par Mehrez
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import store from './data/index.js'
-import { TRANSPORTEURS_PAR_DEFAUT, TYPES } from './lib/constantes.js'
+import { TRANSPORTEURS_PAR_DEFAUT, QUAIS_PAR_DEFAUT, TYPES } from './lib/constantes.js'
 import { prefs } from './lib/prefs.js'
 import Entete from './components/Entete.jsx'
 import PiedDePage from './components/PiedDePage.jsx'
@@ -29,6 +29,7 @@ export default function App() {
   const [quaiOuvert, setQuaiOuvert] = useState(quaiDepuisUrl())
   const [filtre, setFiltre] = useState('tous')
   const [transporteur, setTransporteur] = useState('')
+  const [quaiChoisi, setQuaiChoisi] = useState('')
   const [recherche, setRecherche] = useState('')
   const [toasts, setToasts] = useState([])
   const [flashs, setFlashs] = useState({})
@@ -120,12 +121,13 @@ export default function App() {
     return quais.filter((q) => {
       if (filtre === 'libres' && q.type) return false
       if (['semi', 'caisse', 'prechargee'].includes(filtre) && q.type !== filtre) return false
+      if (quaiChoisi && String(q.numero) !== String(quaiChoisi)) return false
       if (transporteur && q.transporteur !== transporteur) return false
       if (!r) return true
       return String(q.numero) === r || String(q.numero).startsWith(r) ||
         normaliser(q.numeroCaisse).includes(r) || normaliser(q.immatriculation).includes(r) || normaliser(q.transporteur).includes(r)
     })
-  }, [quais, filtre, transporteur, recherche])
+  }, [quais, filtre, transporteur, recherche, quaiChoisi])
 
   const activerNotifs = async () => {
     setChargementNotif(true)
@@ -134,6 +136,12 @@ export default function App() {
   const desactiverNotifs = async () => { await store.desactiverNotifications(); setNotifsActives(false) }
 
   const ouvrir = useCallback((id) => setQuaiOuvert(id), [])
+  // Liste des quais du menu : toujours remplie, comme celle des transporteurs
+  const listeQuais = useMemo(() => (quais.length ? quais.map((q) => q.numero) : QUAIS_PAR_DEFAUT), [quais])
+  const choisirQuai = (n) => {
+    setQuaiChoisi(n)
+    if (n && quais.some((q) => String(q.numero) === String(n))) setQuaiOuvert(String(n))
+  }
   const quaiCourant = quais.find((q) => q.id === String(quaiOuvert) || String(q.numero) === String(quaiOuvert))
   const lectureSeule = Boolean(config?.restrictionModif) && !admin
 
@@ -147,7 +155,7 @@ export default function App() {
             <BanniereNotifications actives={notifsActives} chargement={chargementNotif}
               onActiver={() => activerNotifs().then(() => message('Notifications activées.', 'succes')).catch((e) => message(e.message, 'erreur'))} />
             {lectureSeule && <p className="rounded-xl bg-amber-100 border border-amber-300 p-3 font-semibold">🔒 Consultation seule : l'administrateur a restreint les modifications.</p>}
-            <Filtres quais={quais} onOuvrir={ouvrir} filtre={filtre} setFiltre={setFiltre} recherche={recherche} setRecherche={setRecherche}
+            <Filtres listeQuais={listeQuais} quaiChoisi={quaiChoisi} setQuaiChoisi={choisirQuai} filtre={filtre} setFiltre={setFiltre} recherche={recherche} setRecherche={setRecherche}
               transporteur={transporteur} setTransporteur={setTransporteur} transporteurs={tousTransporteurs} compteurs={compteurs} />
             {erreurBase || (lent && quais.length === 0) ? (
               <div className="rounded-2xl bg-red-50 border-2 border-red-300 p-4 space-y-2">

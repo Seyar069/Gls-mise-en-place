@@ -10,17 +10,13 @@ export const FILTRES = [
   { id: 'prechargee', libelle: 'Préchargées', cle: 'prechargee' },
 ]
 
-export default function Filtres({ quais = [], onOuvrir, filtre, setFiltre, recherche, setRecherche, transporteur, setTransporteur, transporteurs, compteurs }) {
+export default function Filtres({ listeQuais = [], quaiChoisi, setQuaiChoisi, filtre, setFiltre, recherche, setRecherche, transporteur, setTransporteur, transporteurs, compteurs }) {
   return (
     <div className="space-y-3">
-      <select value="" onChange={(e) => e.target.value && onOuvrir?.(e.target.value)} disabled={!quais.length}
-        className={`${classeSaisie} font-bold text-xl bg-gls-clair border-gls`} aria-label="Choisir un quai">
-        <option value="">{quais.length ? '▼ Choisir un quai…' : 'Quais en cours de chargement…'}</option>
-        {quais.map((q) => (
-          <option key={q.id} value={q.id}>
-            Quai {q.numero} — {q.type ? `${q.type === 'semi' ? 'Semi-remorque' : q.type === 'caisse' ? 'Caisse mobile' : 'Caisse préchargée'}${q.transporteur ? ' ' + q.transporteur : ''}` : 'Libre'}
-          </option>
-        ))}
+      <select value={quaiChoisi} onChange={(e) => setQuaiChoisi(e.target.value)}
+        className={`${classeSaisie} font-bold`} aria-label="Filtrer par quai">
+        <option value="">Tous les quais</option>
+        {listeQuais.map((n) => <option key={n} value={n}>Quai {n}</option>)}
       </select>
       <div className="relative">
         <input type="search" value={recherche} onChange={(e) => setRecherche(e.target.value)} enterKeyHint="search"
