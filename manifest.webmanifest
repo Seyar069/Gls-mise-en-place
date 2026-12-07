@@ -1,0 +1,22 @@
+{
+  "name": "GLS Mise en Place",
+  "short_name": "GLS Mise en Place",
+  "description": "Gestion en temps réel de la mise en place des semi-remorques et caisses mobiles sur les quais GLS",
+  "author": "Mehrez",
+  "developer": { "name": "Mehrez" },
+  "lang": "fr",
+  "dir": "ltr",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#061AB1",
+  "theme_color": "#061AB1",
+  "categories": ["business", "productivity"],
+  "icons": [
+    { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
