@@ -107,7 +107,8 @@ def test_timezone_offset_corrected():
     c = PocketOptionClient(EnvSettings(ssid="S", uid=1), store)
     now = _t.time()
     assert abs(c._fix_tick_time(now + 7200.4) - now) < 1 and c.time_offset == 7200
-    assert c._history_shift([now - 3600]) == 7200       # même horloge que les ticks
+    assert c._history_shift([now - 30]) == 0            # lot déjà à l'heure exacte : intact
+    assert c._history_shift([now + 7190]) == 7200       # lot décalé comme les ticks
     c3 = PocketOptionClient(EnvSettings(ssid="S", uid=1), store)
     assert c3._history_shift([now + 7100]) == 7200      # avant tout tick : historique « futur »
     assert c3._history_shift([now - 86400 * 2]) == 0    # vrai historique ancien : intact
