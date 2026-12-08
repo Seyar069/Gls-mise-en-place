@@ -1,0 +1,33 @@
+from app.config import parse_ssid
+from app.pocket import protocol as p
+
+
+def test_parse_frames():
+    assert p.parse_text('0{"sid":"abc","pingInterval":25000}').type == "open"
+    assert p.parse_text("2").type == "ping"
+    assert p.parse_text('40{"sid":"x"}').type == "connect"
+    f = p.parse_text('42["successauth",{"id":"1"}]')
+    assert (f.type, f.event, f.data) == ("event", "successauth", {"id": "1"})
+    f = p.parse_text('451-["updateStream",{"_placeholder":true,"num":0}]')
+    assert (f.type, f.event, f.attachments) == ("binary_event", "updateStream", 1)
+
+
+def test_auth_message_and_ssid():
+    msg = p.auth_message("SECRET", 42, True)
+    assert msg.startswith('42["auth",') and '"isDemo":1' in msg and '"uid":42' in msg and '"platform":2' in msg
+    full = '42["auth",{"session":"abc123","isDemo":0,"uid":777,"platform":2}]'
+    assert parse_ssid(full) == ("abc123", 777, False)
+    assert parse_ssid("rawsession") == ("rawsession", None, None)
+
+
+def test_payloads():
+    assert p.parse_ticks([["EURUSD_otc", 1700000000.5, 1.0812]]) == [("EURUSD_otc", 1700000000.5, 1.0812)]
+    assert p.parse_ticks(["EURUSD_otc", 1700000000, 1.1]) == [("EURUSD_otc", 1700000000.0, 1.1)]
+    assets = p.parse_assets([[5, "EURUSD_otc", "EUR/USD OTC", "currency", 2, 92, 60, 30, 3, 1, 170, 0, [], 0, True],
+                             [6, "#AAPL", "Apple", "stock", 2, 50, 60, 30, 3, 0, 170, 0, [], 0, False], "junk"])
+    assert assets[0]["payout"] == 92 and assets[0]["is_otc"] and assets[0]["is_active"]
+    assert assets[1]["is_active"] is False and not assets[1]["is_otc"]
+    h = p.parse_history({"asset": "EURUSD_otc", "period": 60, "history": [[1, 1.1], [2, 1.2]],
+                         "candles": [[60, 1.0, 1.1, 1.2, 0.9]]})
+    assert h["ticks"] == [(1.0, 1.1), (2.0, 1.2)]
+    assert h["candles"][0] == {"time": 60.0, "open": 1.0, "close": 1.1, "high": 1.2, "low": 0.9, "volume": 0.0}

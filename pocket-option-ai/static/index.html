@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Pocket Option AI Assistant</title>
+  <link rel="stylesheet" href="/static/style.css" />
+  <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">⚡ PO AI Assistant</div>
+  <div class="pills">
+    <span id="po-status" class="pill">Pocket Option…</span>
+    <span id="acct" class="pill">—</span>
+    <span id="balance" class="pill">Solde —</span>
+    <span id="risk-pill" class="pill">Risque —</span>
+  </div>
+  <div class="controls">
+    <label>Mode
+      <select id="mode">
+        <option value="paper">Paper (simulation)</option>
+        <option value="demo">Démo Pocket Option</option>
+        <option value="real">RÉEL</option>
+      </select>
+    </label>
+    <label class="switch"><input type="checkbox" id="auto-trade" /> Auto-trade</label>
+    <button id="enable-notif" class="ghost">🔔 Notifications</button>
+  </div>
+</header>
+<div class="banner">
+  ⚠️ API Pocket Option <b>non officielle</b> · utilisez le <b>compte démo</b> en priorité ·
+  aucun indicateur ne garantit un gain : les options binaires sont à espérance négative sans avantage réel démontré.
+</div>
+
+<nav class="tabs">
+  <button data-tab="dash" class="active">Tableau de bord</button>
+  <button data-tab="journal">Signaux &amp; journal</button>
+  <button data-tab="perf">Performance</button>
+  <button data-tab="lab">Backtest &amp; ML</button>
+  <button data-tab="settings">Réglages</button>
+</nav>
+
+<main>
+  <!-- ======================= TABLEAU DE BORD ======================= -->
+  <section id="tab-dash" class="tab active">
+    <div class="dash">
+      <aside class="card assets">
+        <div class="card-head">
+          <h3>Actifs</h3>
+          <div class="seg" id="asset-filter">
+            <button data-f="all" class="active">Tous</button>
+            <button data-f="otc">OTC</button>
+            <button data-f="real">Réel</button>
+          </div>
+        </div>
+        <input id="asset-search" placeholder="Rechercher…" />
+        <div id="asset-list" class="list"></div>
+      </aside>
+
+      <div class="center">
+        <div class="card">
+          <div class="card-head">
+            <h3 id="chart-title">—</h3>
+            <div class="seg" id="expiry-sel">
+              <button data-e="1" class="active">1 min</button>
+              <button data-e="3">3 min</button>
+              <button data-e="5">5 min</button>
+              <button data-e="15">15 min</button>
+            </div>
+          </div>
+          <div id="chart-meta" class="meta"></div>
+          <div id="chart" class="chart"></div>
+        </div>
+        <div class="card" id="analysis-panel">
+          <div class="card-head"><h3>Analyse</h3>
+            <div>
+              <button id="btn-call" class="call">CALL ▲</button>
+              <button id="btn-put" class="put">PUT ▼</button>
+            </div>
+          </div>
+          <div id="analysis"></div>
+        </div>
+      </div>
+
+      <aside class="card opps">
+        <div class="card-head"><h3>Opportunités</h3><span class="muted" id="scan-time"></span></div>
+        <div id="opps" class="list"></div>
+        <h3 class="mt">Derniers signaux</h3>
+        <div id="live-signals" class="list"></div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ======================= JOURNAL ======================= -->
+  <section id="tab-journal" class="tab">
+    <div class="card">
+      <div class="card-head"><h3>Journal des trades</h3>
+        <div><a class="btn" href="/api/export/trades.csv">Export CSV</a></div>
+      </div>
+      <div class="table-wrap"><table id="trades-table"></table></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h3>Signaux</h3>
+        <div><a class="btn" href="/api/export/signals.csv">Export CSV</a></div>
+      </div>
+      <div class="table-wrap"><table id="signals-table"></table></div>
+    </div>
+  </section>
+
+  <!-- ======================= PERFORMANCE ======================= -->
+  <section id="tab-perf" class="tab">
+    <div class="card">
+      <div class="card-head"><h3>Performance</h3>
+        <div class="seg" id="perf-mode">
+          <button data-m="paper" class="active">Paper</button>
+          <button data-m="demo">Démo</button>
+          <button data-m="real">Réel</button>
+        </div>
+      </div>
+      <div id="perf-cards" class="grid3"></div>
+      <h4>Courbe d'équité</h4>
+      <div id="equity" class="chart small"></div>
+    </div>
+  </section>
+
+  <!-- ======================= LAB ======================= -->
+  <section id="tab-lab" class="tab">
+    <div class="grid2">
+      <div class="card">
+        <h3>Backtest</h3>
+        <p class="muted">Rejoue la stratégie (réglages actuels) sur l'historique de la source de l'actif :
+          Pocket Option pour l'OTC, Yahoo Finance pour le réel. Les deux ne sont jamais mélangés.</p>
+        <div class="form">
+          <label>Actif <input id="bt-asset" value="EURUSD_otc" /></label>
+          <label>Expiration
+            <select id="bt-expiry"><option>1</option><option>3</option><option>5</option><option>15</option></select>
+          </label>
+          <label>Payout % <input id="bt-payout" type="number" placeholder="auto" /></label>
+          <button id="bt-run">Lancer</button>
+        </div>
+        <div id="bt-result"></div>
+      </div>
+      <div class="card">
+        <h3>Modèle ML (scikit-learn)</h3>
+        <p class="muted">Un modèle distinct par type de données. Une fois entraîné, donnez un poids &gt; 0
+          à « ml » dans les réglages du profil correspondant.</p>
+        <div class="form">
+          <label>Type
+            <select id="ml-kind"><option value="otc">OTC (Pocket Option)</option><option value="real">Réel (Yahoo)</option></select>
+          </label>
+          <label>Expiration
+            <select id="ml-expiry"><option>1</option><option>3</option><option>5</option><option>15</option></select>
+          </label>
+          <button id="ml-train">Entraîner</button>
+        </div>
+        <div id="ml-result"></div>
+        <h4>Modèles disponibles</h4>
+        <div id="ml-models"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================= RÉGLAGES ======================= -->
+  <section id="tab-settings" class="tab">
+    <div class="settings-actions">
+      <button id="save-settings">💾 Enregistrer</button>
+      <button id="reset-settings" class="ghost">Valeurs par défaut</button>
+      <span id="save-msg" class="muted"></span>
+    </div>
+    <div class="grid2">
+      <div class="card">
+        <div class="card-head"><h3>Indice de confiance</h3>
+          <div class="seg" id="profile-sel">
+            <button data-p="otc" class="active">Profil OTC</button>
+            <button data-p="real">Profil Réel</button>
+          </div>
+        </div>
+        <div id="profile-form"></div>
+      </div>
+      <div class="card">
+        <h3>Gestion des risques</h3>
+        <div id="risk-form"></div>
+      </div>
+      <div class="card">
+        <h3>Notifications</h3>
+        <div id="notif-form"></div>
+      </div>
+      <div class="card">
+        <h3>Trading &amp; surveillance</h3>
+        <div id="trading-form"></div>
+        <h4>Correspondance Pocket Option → Yahoo</h4>
+        <textarea id="symbol-map" rows="10"></textarea>
+        <p class="muted">Une ligne par actif : <code>EURUSD = EURUSD=X</code></p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<dialog id="real-dialog">
+  <h3>⚠️ Activer le trading RÉEL</h3>
+  <p>Vous allez passer en compte réel sur une API non officielle. Les pertes peuvent être totales.
+    Le verrou <code>PO_ALLOW_REAL_TRADING=true</code> doit être présent dans le .env.</p>
+  <p>Tapez exactement : <b id="real-phrase">JE CONFIRME LE TRADING REEL</b></p>
+  <input id="real-input" autocomplete="off" />
+  <div class="row">
+    <button id="real-cancel" class="ghost">Annuler</button>
+    <button id="real-ok" class="put">Confirmer</button>
+  </div>
+  <p id="real-error" class="err"></p>
+</dialog>
+
+<div id="toasts"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

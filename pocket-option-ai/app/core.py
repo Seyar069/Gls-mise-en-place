@@ -1,0 +1,392 @@
+"""Orchestrateur : scanner multi-actifs, signaux, notifications, auto-trading, résolution."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import time
+from typing import Any
+
+import pandas as pd
+
+from .analysis.engine import Signal, evaluate
+from .analysis.ml import MLModels, build_features, make_dataset
+from .backtest import run_backtest
+from .config import EnvSettings, Settings
+from .data.candles import CandleStore
+from .data.market_hours import is_market_open
+from .data.router import DataRouter, MarketSnapshot, is_otc, kind_of
+from .data.yahoo import YahooFeed
+from .db import Database
+from .notify import Notifier, format_result, format_signal
+from .pocket.client import PocketOptionClient
+from .pocket.simulator import SimulatedPocketOption
+from .risk import RiskManager, performance
+from .trading import Executor
+
+log = logging.getLogger("core")
+
+
+def clean(o: Any) -> Any:
+    """Rend un objet sérialisable JSON (NaN -> None)."""
+    if isinstance(o, float):
+        return None if math.isnan(o) or math.isinf(o) else o
+    if isinstance(o, dict):
+        return {k: clean(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [clean(v) for v in o]
+    return o
+
+
+class Hub:
+    """Diffusion temps réel vers les navigateurs connectés (WebSocket)."""
+
+    def __init__(self) -> None:
+        self.clients: set[Any] = set()
+
+    async def broadcast(self, msg: dict[str, Any]) -> None:
+        dead = []
+        for ws in list(self.clients):
+            try:
+                await ws.send_json(clean(msg))
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.clients.discard(ws)
+
+
+class TradingApp:
+    def __init__(self, env: EnvSettings | None = None, db: Database | None = None):
+        self.env = env or EnvSettings.load()
+        self.db = db or Database(self.env.db_path)
+        stored = self.db.get_setting("settings")
+        self.settings = Settings.model_validate(stored) if stored else Settings()
+        self.store = CandleStore()
+        self.yahoo = YahooFeed(self.db)
+        self.router = DataRouter(self.store, self.yahoo)
+        self.hub = Hub()
+        if self.env.simulator:
+            self.client = SimulatedPocketOption(self.store, self._on_po_event)
+        else:
+            self.client = PocketOptionClient(self.env, self.store, self._on_po_event)
+        models_dir = str((self.env.db_path.rsplit("/", 1)[0] if "/" in self.env.db_path else ".") + "/models")
+        self.ml = MLModels(models_dir)
+        self.risk = RiskManager(self.db, self.env.timezone)
+        self.executor = Executor(self.db, self.client, self.store, self.env)
+        self.notifier = Notifier(self.hub.broadcast, self.db)
+        self.latest: dict[str, dict[str, Any]] = {}
+        self._emitted: dict[str, int] = {}
+        self._payout_alerted: dict[str, bool] = {}
+        self._tasks: list[asyncio.Task] = []
+        self.started_at = time.time()
+        if self.settings.trading.mode == "real":  # jamais de réel au démarrage sans reconfirmation
+            self.settings.trading.mode = "paper"
+            self.settings.trading.auto_trade = False
+
+    # ---------------------------------------------------------------- cycle
+    async def start(self) -> None:
+        self.client.start()
+        await self._subscribe_watchlist()
+        self._tasks = [
+            asyncio.create_task(self._loop(self.scan_once, lambda: self.settings.trading.scan_interval_s), name="scanner"),
+            asyncio.create_task(self._loop(self.resolve_once, lambda: 2), name="resolver"),
+            asyncio.create_task(self._loop(self.broadcast_status, lambda: 5), name="status"),
+        ]
+
+    async def stop(self) -> None:
+        for t in self._tasks:
+            t.cancel()
+        await self.client.stop()
+
+    async def _loop(self, fn, interval) -> None:
+        await asyncio.sleep(2)
+        while True:
+            try:
+                await fn()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Erreur dans %s", fn.__name__)
+            await asyncio.sleep(interval())
+
+    async def _subscribe_watchlist(self) -> None:
+        tfs = self.settings.trading.timeframes
+        periods = sorted({p for e in self.settings.trading.expiries for p in tfs[str(e)]} | {60})
+        for asset in self.settings.trading.watchlist:
+            # actifs non-OTC aussi : le prix Pocket Option sert au contrôle de cohérence
+            await self.client.subscribe(asset, periods if is_otc(asset) else [60])
+
+    def save_settings(self, new: Settings) -> None:
+        if new.trading.mode == "real" and not self.executor.real_allowed():
+            raise PermissionError("Le mode réel exige PO_ALLOW_REAL_TRADING=true et une confirmation explicite")
+        old_watch = (self.settings.trading.watchlist, self.settings.trading.expiries)
+        self.settings = new
+        self.db.set_setting("settings", new.model_dump())
+        if (new.trading.watchlist, new.trading.expiries) != old_watch:
+            asyncio.get_event_loop().create_task(self._subscribe_watchlist())
+
+    # ---------------------------------------------------------------- PO events
+    async def _on_po_event(self, name: str, data: Any) -> None:
+        if name == "status":
+            await self.hub.broadcast({"type": "status", "data": self.status()})
+        elif name == "assets":
+            await self._check_payout_alerts()
+        elif name == "order_closed":
+            for t in self.executor.on_broker_close(data):
+                await self._trade_closed(t)
+
+    # ---------------------------------------------------------------- analyse
+    def payout_of(self, asset: str) -> float | None:
+        a = self.client.assets.get(asset)
+        return float(a["payout"]) if a and a.get("payout") is not None else None
+
+    async def snapshot(self, asset: str, expiry: int) -> MarketSnapshot:
+        tf, htf = self.settings.trading.timeframes[str(expiry)]
+        prof = self.settings.profile_for(kind_of(asset))
+        return await self.router.snapshot(
+            asset, tf, htf, symbol_map=self.settings.symbol_map,
+            max_age_s=self.settings.risk.max_data_age_s,
+            max_dev_pct=self.settings.risk.max_price_deviation_pct,
+            yahoo_poll_s=self.settings.trading.yahoo_poll_s, lookback=prof.lookback + 60,
+        )
+
+    async def analyze(self, asset: str, expiry: int) -> dict[str, Any]:
+        kind = kind_of(asset)
+        prof = self.settings.profile_for(kind)
+        snap = await self.snapshot(asset, expiry)
+        ml_vote = None
+        if prof.weights.get("ml", 0) > 0 and len(snap.df) >= 60:
+            feats = build_features(snap.df, prof)
+            ml_vote = self.ml.vote(kind, snap.timeframe_s, feats.iloc[-1])
+        sig: Signal = evaluate(snap.df, prof, snap.higher, ml_vote)
+        payout = self.payout_of(asset)
+        po_asset = self.client.assets.get(asset)
+        if snap.blocked:
+            sig.block(snap.blocked)
+        elif po_asset is not None and po_asset.get("is_active") is False:
+            sig.block("Actif fermé sur Pocket Option")
+        elif payout is not None and payout < self.settings.risk.min_payout:
+            sig.block(f"Payout {payout:.0f}% < minimum {self.settings.risk.min_payout:.0f}%")
+        elif payout is None:
+            sig.reasons.append("Payout inconnu (actif non listé par Pocket Option)")
+        res = {
+            "asset": asset, "kind": kind, "source": snap.source, "expiry_min": expiry,
+            "timeframe_s": snap.timeframe_s, "payout": payout, "ts": time.time(),
+            "signal": sig.to_dict(), "data": snap.meta(),
+        }
+        self.latest[f"{asset}|{expiry}"] = clean(res)
+        return res
+
+    async def scan_once(self) -> None:
+        tr = self.settings.trading
+        best = []
+        for asset in list(tr.watchlist):
+            for expiry in list(tr.expiries):
+                try:
+                    res = await self.analyze(asset, expiry)
+                except Exception as e:
+                    log.warning("Analyse %s/%s échouée : %s", asset, expiry, e)
+                    continue
+                sig = res["signal"]
+                key = f"{asset}|{expiry}"
+                if sig["direction"] in ("CALL", "PUT") and self._emitted.get(key) != sig["candle_time"]:
+                    self._emitted[key] = sig["candle_time"]
+                    best.append(res)
+        await self.hub.broadcast({"type": "analysis", "data": list(self.latest.values())})
+        # meilleures opportunités en premier
+        for res in sorted(best, key=lambda r: -r["signal"]["confidence"]):
+            await self._handle_signal(res)
+
+    async def _handle_signal(self, res: dict[str, Any]) -> None:
+        sig = res["signal"]
+        record = {
+            "ts": time.time(), "asset": res["asset"], "kind": res["kind"], "source": res["source"],
+            "direction": sig["direction"], "expiry_min": res["expiry_min"], "timeframe_s": res["timeframe_s"],
+            "score": sig["score"], "confidence": sig["confidence"], "payout": res["payout"],
+            "price": sig["price"], "regime": sig["regime"], "aligned": sig["aligned"],
+            "reasons": sig["reasons"], "details": {"candle_time": sig["candle_time"], "votes": sig["votes"], "weights": sig["effective_weights"],
+                                                   "data": res["data"]},
+        }
+        record["id"] = self.db.insert_signal(record)
+        await self.hub.broadcast({"type": "signal", "data": record})
+        ncfg = self.settings.notifications
+        if sig["confidence"] >= ncfg.min_confidence:  # mode silencieux sous le seuil
+            title, body = format_signal(record)
+            await self.notifier.send(title, body, ncfg, "signal", record)
+        if self.settings.trading.auto_trade:
+            await self.try_trade(record, source="auto")
+
+    async def try_trade(self, record: dict[str, Any], source: str = "manual") -> dict[str, Any]:
+        tr, rk = self.settings.trading, self.settings.risk
+        mode = tr.mode
+        if mode == "real" and not self.executor.real_allowed():
+            return {"ok": False, "reasons": ["Trading réel non confirmé"]}
+        if mode in ("demo", "real") and self.env.simulator:
+            return {"ok": False, "reasons": ["Simulateur actif : seul le paper trading est possible"]}
+        prof = self.settings.profile_for(record["kind"])
+        blocked = record.get("details", {}).get("data", {}).get("blocked")
+        decision = self.risk.check(
+            mode=mode, asset=record["asset"], payout=record.get("payout"),
+            confidence=record["confidence"], min_confidence=prof.min_confidence,
+            broker_balance=self.client.balance if mode != "paper" else None, cfg=rk, data_blocked=blocked,
+        )
+        st = self.risk.status(mode, self.client.balance, rk)
+        if st["safe_mode_triggered"] and mode == "real":
+            await self._enter_safe_mode(st)
+        if not decision.allowed:
+            await self.hub.broadcast({"type": "risk_block", "data": {"asset": record["asset"], "reasons": decision.reasons}})
+            return {"ok": False, "reasons": decision.reasons}
+        try:
+            trade = await self.executor.open(mode=mode, signal=record, signal_id=record.get("id"),
+                                             amount=decision.stake, price_fallback=record.get("price"))
+        except Exception as e:
+            log.warning("Ouverture du trade refusée : %s", e)
+            return {"ok": False, "reasons": [str(e)]}
+        await self.hub.broadcast({"type": "trade_opened", "data": trade})
+        return {"ok": True, "trade": trade}
+
+    async def _enter_safe_mode(self, st: dict[str, Any]) -> None:
+        self.settings.trading.mode = "paper"
+        self.executor.real_confirmed = False
+        self.db.set_setting("settings", self.settings.model_dump())
+        await self.notifier.send("⚠️ Mode safe activé",
+                                 f"Drawdown {st['drawdown_pct']}% : trading réel désactivé, retour en paper trading.",
+                                 self.settings.notifications, "safe_mode")
+
+    async def resolve_once(self) -> None:
+        def lookup(asset: str) -> float | None:
+            if is_otc(asset):
+                return None
+            for (sym, tf), state in self.yahoo._state.items():
+                if sym == self.settings.symbol_map.get(asset) and not state.df.empty:
+                    return float(state.df["close"].iloc[-1])
+            return None
+
+        for t in self.executor.resolve_expired(lookup):
+            await self._trade_closed(t)
+
+    async def _trade_closed(self, t: dict[str, Any]) -> None:
+        await self.hub.broadcast({"type": "trade_closed", "data": t})
+        ncfg = self.settings.notifications
+        if ncfg.result_alerts:
+            title, body = format_result(t)
+            await self.notifier.send(title, body, ncfg, "result", t)
+
+    async def _check_payout_alerts(self) -> None:
+        ncfg = self.settings.notifications
+        if not ncfg.payout_alerts:
+            return
+        for asset in self.settings.trading.watchlist:
+            p = self.payout_of(asset)
+            if p is None:
+                continue
+            above = p >= ncfg.payout_alert_threshold
+            if above and not self._payout_alerted.get(asset):
+                await self.notifier.send(f"💰 Payout {asset} : {p:.0f}%",
+                                         f"Le payout de {asset} dépasse {ncfg.payout_alert_threshold:.0f}%.",
+                                         ncfg, "payout")
+            self._payout_alerted[asset] = above
+
+    async def broadcast_status(self) -> None:
+        if self.env.simulator:
+            await self._check_payout_alerts()
+        await self.hub.broadcast({"type": "status", "data": self.status()})
+
+    # ---------------------------------------------------------------- vues
+    def status(self) -> dict[str, Any]:
+        mode = self.settings.trading.mode
+        return {
+            "pocket_option": self.client.status(),
+            "mode": mode, "auto_trade": self.settings.trading.auto_trade,
+            "real_allowed_env": self.env.allow_real, "real_confirmed": self.executor.real_confirmed,
+            "risk": self.risk.status(mode, self.client.balance, self.settings.risk),
+            "notifications": self.notifier.configured(), "ml_models": self.ml.meta,
+            "server_time": time.time(),
+        }
+
+    def assets(self, filt: str = "all") -> list[dict[str, Any]]:
+        names = set(self.client.assets) | set(self.settings.trading.watchlist)
+        out = []
+        for name in sorted(names):
+            a = self.client.assets.get(name, {})
+            otc = is_otc(name)
+            if (filt == "otc" and not otc) or (filt == "real" and otc):
+                continue
+            ysym = None if otc else self.settings.symbol_map.get(name)
+            last = self.store.last_price(name)
+            is_open, note = is_market_open(name, ysym)
+            out.append({
+                "symbol": name, "name": a.get("name", name), "type": a.get("type", ""),
+                "payout": a.get("payout"), "is_otc": otc, "badge": "OTC" if otc else "Réel (Yahoo)",
+                "source": "pocket_option" if otc else "yahoo", "yahoo_symbol": ysym,
+                "po_active": a.get("is_active", None), "market_open": is_open and a.get("is_active", True),
+                "market_note": note, "last_tick": last[0] if last else None, "price": last[1] if last else None,
+                "watched": name in self.settings.trading.watchlist,
+                "payout_ok": a.get("payout") is not None and a["payout"] >= self.settings.risk.min_payout,
+            })
+        return out
+
+    async def chart(self, asset: str, tf: int, n: int = 300) -> dict[str, Any]:
+        from .analysis.engine import compute_frame
+
+        if is_otc(asset):
+            df = self.store.candles(asset, tf, n=n)
+            source = "pocket_option"
+        else:
+            ysym = self.settings.symbol_map.get(asset)
+            if not ysym:
+                return {"candles": [], "source": "yahoo", "error": "Symbole Yahoo inconnu"}
+            df, _ = await self.yahoo.candles(ysym, tf, self.settings.trading.yahoo_poll_s)
+            df = df.tail(n)
+            source = "yahoo"
+        overlays: dict[str, list] = {}
+        if len(df) >= 30:
+            fr = compute_frame(df.reset_index(drop=True), self.settings.profile_for(kind_of(asset)))
+            for col in ("ema9", "ema21", "bb_upper", "bb_lower"):
+                overlays[col] = [{"time": int(t), "value": float(v)} for t, v in zip(df["time"], fr[col]) if not pd.isna(v)]
+        sigs = [s for s in self.db.recent_signals(500) if s["asset"] == asset and s["timeframe_s"] == tf]
+        return clean({
+            "asset": asset, "source": source, "timeframe_s": tf,
+            "candles": df.to_dict("records"), "overlays": overlays,
+            "markers": [{"time": int(s["details"].get("candle_time") or s["ts"] // tf * tf),
+                         "direction": s["direction"], "confidence": s["confidence"]} for s in sigs],
+        })
+
+    def performance(self, mode: str | None) -> dict[str, Any]:
+        trades = self.db.trades(mode=mode)
+        start = self.settings.risk.paper_start_balance if mode == "paper" else 0.0
+        return performance(trades, start)
+
+    async def history_for(self, asset: str, tf: int) -> tuple[str, pd.DataFrame]:
+        """Historique d'un actif depuis SA source (jamais de mélange)."""
+        if is_otc(asset):
+            if hasattr(self.client, "load_history") and self.client.authenticated:
+                await self.client.load_history(asset, tf, count=1000)
+                await asyncio.sleep(3)
+            return "pocket_option", self.store.candles(asset, tf, closed_only=True)
+        ysym = self.settings.symbol_map.get(asset)
+        if not ysym:
+            raise ValueError(f"Symbole Yahoo inconnu pour {asset}")
+        df, _ = await self.yahoo.candles(ysym, tf)
+        return "yahoo", df
+
+    async def backtest(self, asset: str, expiry: int, payout: float | None) -> dict[str, Any]:
+        tf, htf = self.settings.trading.timeframes[str(expiry)]
+        source, df = await self.history_for(asset, tf)
+        prof = self.settings.profile_for(kind_of(asset))
+        pay = payout or self.payout_of(asset) or 80
+        res = await asyncio.to_thread(run_backtest, df, prof, tf, expiry, pay, htf if prof.mtf_confirm else None)
+        return clean({**res, "asset": asset, "source": source, "expiry_min": expiry, "timeframe_s": tf})
+
+    async def train(self, kind: str, expiry: int, assets: list[str] | None = None) -> dict[str, Any]:
+        tf, _ = self.settings.trading.timeframes[str(expiry)]
+        horizon = max(1, round(expiry * 60 / tf))
+        assets = assets or [a for a in self.settings.trading.watchlist if kind_of(a) == kind]
+        sets = []
+        for a in assets:
+            if kind_of(a) != kind:
+                raise ValueError(f"{a} n'est pas un actif '{kind}' : mélange OTC / réel interdit")
+            sets.append(await self.history_for(a, tf))
+        prof = self.settings.profile_for(kind)
+        ds = await asyncio.to_thread(make_dataset, sets, kind, horizon, prof)
+        return await asyncio.to_thread(self.ml.train, ds, tf, horizon)

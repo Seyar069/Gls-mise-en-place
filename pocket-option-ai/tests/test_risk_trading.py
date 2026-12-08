@@ -1,0 +1,97 @@
+import time
+
+import pytest
+
+from app.config import RiskSettings
+from app.db import Database
+from app.risk import RiskManager
+from app.trading import Executor, REAL_CONFIRMATION_PHRASE
+from app.data.candles import CandleStore
+
+
+def trade(db, result, pnl, mode="paper", asset="EURUSD_otc", ago=60):
+    now = time.time()
+    db.insert_trade({"opened_at": now - ago, "expires_at": now - ago + 60, "closed_at": now - ago + 60,
+                     "asset": asset, "kind": "otc", "source": "pocket_option", "mode": mode,
+                     "direction": "CALL", "expiry_min": 1, "amount": 10, "payout": 90,
+                     "entry_price": 1, "exit_price": 1.1, "result": result, "pnl": pnl})
+
+
+def check(rm, cfg, **kw):
+    args = dict(mode="paper", asset="GBPUSD_otc", payout=90, confidence=80, min_confidence=70,
+                broker_balance=None, cfg=cfg)
+    args.update(kw)
+    return rm.check(**args)
+
+
+def test_allows_clean_trade():
+    db = Database(":memory:")
+    d = check(RiskManager(db, "UTC"), RiskSettings())
+    assert d.allowed and d.stake == 1
+
+
+def test_payout_and_confidence_filters():
+    rm, cfg = RiskManager(Database(":memory:"), "UTC"), RiskSettings(min_payout=85)
+    assert not check(rm, cfg, payout=80).allowed
+    assert not check(rm, cfg, confidence=60).allowed
+    assert not check(rm, cfg, data_blocked="Donnée Yahoo trop ancienne").allowed
+
+
+def test_daily_loss_limit():
+    db = Database(":memory:")
+    for _ in range(2):
+        trade(db, "win", 0, ago=500)
+    trade(db, "loss", -30, ago=400)
+    trade(db, "win", 9, ago=300)
+    trade(db, "loss", -30, ago=200)
+    d = check(RiskManager(db, "UTC"), RiskSettings(daily_loss_limit_pct=5, max_consecutive_losses=10))
+    assert not d.allowed and any("perte quotidienne" in r for r in d.reasons)
+
+
+def test_consecutive_losses_pause():
+    db = Database(":memory:")
+    for i in range(3):
+        trade(db, "loss", -1, ago=300 - i * 60)
+    d = check(RiskManager(db, "UTC"), RiskSettings(max_consecutive_losses=3, pause_minutes=60))
+    assert not d.allowed and any("Pause" in r for r in d.reasons)
+
+
+def test_max_trades():
+    db = Database(":memory:")
+    for i in range(3):
+        trade(db, "win", 0.9, ago=100 + i)
+    assert not check(RiskManager(db, "UTC"), RiskSettings(max_trades_per_day=3)).allowed
+
+
+def test_percent_stake():
+    d = check(RiskManager(Database(":memory:"), "UTC"), RiskSettings(stake_mode="percent", stake_percent=2))
+    assert d.stake == 20  # 2 % de 1000
+
+
+class Env:
+    allow_real = False
+
+
+def test_real_trading_locked():
+    ex = Executor(Database(":memory:"), None, CandleStore(), Env())
+    with pytest.raises(PermissionError):
+        ex.confirm_real(REAL_CONFIRMATION_PHRASE)
+    Env.allow_real = True
+    with pytest.raises(PermissionError):
+        ex.confirm_real("oui")
+    ex.confirm_real(REAL_CONFIRMATION_PHRASE.lower())
+    assert ex.real_allowed()
+    Env.allow_real = False
+
+
+async def test_paper_trade_lifecycle():
+    db, store = Database(":memory:"), CandleStore()
+    store.apply_tick("EURUSD_otc", time.time(), 1.1000)
+    ex = Executor(db, None, store, Env())
+    sig = {"asset": "EURUSD_otc", "kind": "otc", "source": "pocket_option", "direction": "CALL",
+           "expiry_min": 1, "payout": 90, "confidence": 80}
+    t = await ex.open(mode="paper", signal=sig, signal_id=None, amount=10, price_fallback=None)
+    db.update_trade(t["id"], expires_at=time.time() - 5)
+    store.apply_tick("EURUSD_otc", time.time(), 1.1010)
+    closed = ex.resolve_expired(lambda a: None)
+    assert closed[0]["result"] == "win" and closed[0]["pnl"] == 9.0

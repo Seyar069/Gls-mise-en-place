@@ -1,0 +1,323 @@
+"""Client WebSocket Pocket Option (socket.io / Engine.IO v4 sur aiohttp).
+
+Pourquoi aiohttp plutôt que python-socketio ? Pocket Option envoie ses données sous
+forme d'événements binaires (451-[... _placeholder ...]) et attend des en-têtes
+précis (Origin) : un client bas niveau donne un contrôle total sur ces détails, sur
+le fallback multi-régions et sur la reconnexion.
+
+Fonctions :
+- authentification par SSID (lu depuis l'environnement, jamais journalisé),
+- reconnexion automatique avec backoff exponentiel et rotation des régions,
+- keep-alive (pong Engine.IO + "ps" applicatif),
+- parsing des ticks, actifs/payouts, historiques, ordres et résultats.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import random
+import time
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable
+
+import aiohttp
+
+from ..config import EnvSettings
+from ..data.candles import CandleStore
+from . import protocol as p
+
+log = logging.getLogger("pocket")
+
+EventCallback = Callable[[str, Any], Awaitable[None] | None]
+
+
+@dataclass
+class OrderResult:
+    broker_id: str
+    open_price: float | None
+    raw: dict[str, Any]
+
+
+class PocketOptionClient:
+    HEADERS = {
+        "Origin": "https://pocketoption.com",
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131 Safari/537.36",
+    }
+
+    def __init__(self, env: EnvSettings, store: CandleStore, on_event: EventCallback | None = None):
+        self.env = env
+        self.store = store
+        self.on_event = on_event
+        self.is_demo = env.is_demo
+        self.assets: dict[str, dict[str, Any]] = {}
+        self.balance: float | None = None
+        self.connected = False
+        self.authenticated = False
+        self.region: str | None = None
+        self.last_message_at: float = 0
+        self.last_error: str | None = None
+        self.subscriptions: set[str] = set()
+        self._ws: aiohttp.ClientWebSocketResponse | None = None
+        self._task: asyncio.Task | None = None
+        self._stop = asyncio.Event()
+        self._pending_binary: list[str] = []
+        self._order_waiters: dict[int, asyncio.Future] = {}
+        self._history_index: dict[int, tuple[str, int]] = {}
+        self._send_lock = asyncio.Lock()
+        self._reconnect = asyncio.Event()
+
+    # ------------------------------------------------------------------ cycle
+    def start(self) -> None:
+        if not self.env.has_credentials:
+            self.last_error = "PO_SSID / PO_UID absents du .env : connexion Pocket Option désactivée"
+            log.warning(self.last_error)
+            return
+        self._stop.clear()
+        self._task = asyncio.create_task(self._run(), name="pocket-option")
+
+    async def stop(self) -> None:
+        self._stop.set()
+        if self._ws is not None:
+            await self._ws.close()
+        if self._task:
+            self._task.cancel()
+
+    async def set_demo(self, demo: bool) -> None:
+        """Change de compte (démo/réel) : nouvelle authentification sur les bons serveurs."""
+        if demo == self.is_demo:
+            return
+        self.is_demo = demo
+        self._reconnect.set()
+        if self._ws is not None:
+            await self._ws.close()
+
+    async def _run(self) -> None:
+        attempt = 0
+        while not self._stop.is_set():
+            urls = list(self.env.urls_for(self.is_demo))
+            for url in urls:
+                if self._stop.is_set():
+                    return
+                self._reconnect.clear()
+                try:
+                    await self._session(url)
+                    attempt = 0
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # erreurs réseau / handshake
+                    self.last_error = f"{_host(url)} : {type(e).__name__} {e}"[:200]
+                    log.warning("Connexion Pocket Option échouée (%s)", self.last_error)
+                finally:
+                    self.connected = self.authenticated = False
+                    self._ws = None
+                    await self._emit("status", self.status())
+                if self._reconnect.is_set():
+                    break  # changement démo/réel : repartir avec la nouvelle liste
+                attempt += 1
+                delay = min(60, 2 ** min(attempt, 6)) + random.random()
+                await asyncio.sleep(delay)
+
+    async def _session(self, url: str) -> None:
+        timeout = aiohttp.ClientTimeout(total=None, connect=15, sock_read=90)
+        async with aiohttp.ClientSession(timeout=timeout, headers=self.HEADERS) as session:
+            async with session.ws_connect(url, heartbeat=None, max_msg_size=0, autoping=True) as ws:
+                self._ws = ws
+                self.region = _host(url)
+                self.connected = True
+                log.info("WebSocket ouvert : %s", self.region)
+                keepalive = asyncio.create_task(self._keepalive())
+                try:
+                    async for msg in ws:
+                        self.last_message_at = time.time()
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            await self._on_text(msg.data)
+                        elif msg.type == aiohttp.WSMsgType.BINARY:
+                            await self._on_binary(msg.data)
+                        elif msg.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSED):
+                            break
+                finally:
+                    keepalive.cancel()
+
+    async def _keepalive(self) -> None:
+        while True:
+            await asyncio.sleep(20)
+            await self._send(p.encode_event("ps"))
+            if self.last_message_at and time.time() - self.last_message_at > 75 and self._ws:
+                log.warning("Aucune donnée depuis 75 s : reconnexion")
+                await self._ws.close()
+                return
+
+    async def _send(self, raw: str) -> None:
+        if self._ws is None or self._ws.closed:
+            raise ConnectionError("WebSocket Pocket Option non connecté")
+        async with self._send_lock:
+            await self._ws.send_str(raw)
+
+    # -------------------------------------------------------------- réception
+    async def _on_text(self, raw: str) -> None:
+        f = p.parse_text(raw)
+        if f.type == "open":
+            await self._send("40")
+        elif f.type == "ping":
+            await self._send("3")
+        elif f.type == "connect":
+            # namespace connecté -> authentification (SSID jamais loggé)
+            await self._send(p.auth_message(self.env.ssid, self.env.uid, self.is_demo))
+        elif f.type == "event":
+            await self._dispatch(f.event or "", f.data)
+        elif f.type == "binary_event":
+            self._pending_binary.append(f.event or "")
+        elif f.type == "error":
+            self.last_error = f"Erreur socket.io : {f.data}"
+            log.warning(self.last_error)
+
+    async def _on_binary(self, payload: bytes) -> None:
+        event = self._pending_binary.pop(0) if self._pending_binary else "unknown"
+        await self._dispatch(event, p.parse_binary(payload))
+
+    async def _dispatch(self, event: str, data: Any) -> None:
+        if event == "successauth":
+            self.authenticated = True
+            self.last_error = None
+            log.info("Authentifié sur Pocket Option (%s)", "démo" if self.is_demo else "RÉEL")
+            await self._emit("status", self.status())
+            for asset in list(self.subscriptions):
+                await self._subscribe_now(asset)
+        elif event in ("NotAuthorized", "notAuthorized", "failauth"):
+            self.last_error = "SSID refusé ou expiré : reconnectez-vous sur pocketoption.com et mettez à jour PO_SSID"
+            self.authenticated = False
+            await self._emit("status", self.status())
+            if self._ws:
+                await self._ws.close()
+        elif event == "updateStream":
+            for asset, ts, price in p.parse_ticks(data):
+                self.store.apply_tick(asset, ts, price)
+        elif event == "updateAssets":
+            for a in p.parse_assets(data):
+                self.assets[a["symbol"]] = a
+            await self._emit("assets", None)
+        elif event in ("updateHistoryNewFast", "updateHistoryNew", "loadHistoryPeriod", "loadHistoryPeriodFast"):
+            self._on_history(data)
+        elif event in ("successupdateBalance", "updateBalance"):
+            if isinstance(data, dict) and "balance" in data:
+                self.balance = float(data["balance"])
+                await self._emit("balance", self.balance)
+        elif event == "successopenOrder":
+            self._resolve_order(data, None)
+        elif event == "failopenOrder":
+            self._resolve_order(data, data if isinstance(data, (dict, str)) else "refusé")
+        elif event in ("successcloseOrder", "closeOrder"):
+            await self._emit("order_closed", data)
+
+    def _on_history(self, data: Any) -> None:
+        h = p.parse_history(data)
+        asset, period = h["asset"], h["period"]
+        if h["index"] is not None and h["index"] in self._history_index:
+            asset, period = self._history_index.pop(h["index"])
+        if not asset or not period:
+            return
+        period = int(period)
+        if h["candles"]:
+            self.store.set_history(asset, period, h["candles"])
+        if h["ticks"]:
+            self.store.history_from_ticks(asset, period, h["ticks"])
+        if period != 60 and h["ticks"]:
+            self.store.history_from_ticks(asset, 60, h["ticks"])
+
+    def _resolve_order(self, data: Any, error: Any) -> None:
+        req_id = data.get("requestId") if isinstance(data, dict) else None
+        fut = self._order_waiters.pop(req_id, None) if req_id is not None else None
+        if fut is None and self._order_waiters:  # pas d'identifiant : on résout le plus ancien
+            fut = self._order_waiters.pop(next(iter(self._order_waiters)))
+        if fut and not fut.done():
+            if error is not None:
+                fut.set_exception(RuntimeError(f"Ordre refusé : {error}"))
+            else:
+                fut.set_result(data)
+
+    async def _emit(self, name: str, data: Any) -> None:
+        if self.on_event:
+            res = self.on_event(name, data)
+            if asyncio.iscoroutine(res):
+                await res
+
+    # ------------------------------------------------------------------ actions
+    async def subscribe(self, asset: str, periods: list[int]) -> None:
+        for per in periods:
+            self.store.track(asset, per)
+        self.subscriptions.add(asset)
+        if self.authenticated:
+            await self._subscribe_now(asset)
+
+    async def _subscribe_now(self, asset: str) -> None:
+        try:
+            await self._send(p.encode_event("subfor", asset))
+            for per in sorted(self.store.periods(asset)):
+                await self._send(p.encode_event("changeSymbol", {"asset": asset, "period": per}))
+                await self.load_history(asset, per, count=300)
+        except ConnectionError:
+            pass
+
+    async def load_history(self, asset: str, period: int, count: int = 300, end: int | None = None) -> None:
+        end = end or int(time.time())
+        index = end * 100 + random.randint(0, 99)
+        self._history_index[index] = (asset, period)
+        await self._send(p.encode_event("loadHistoryPeriod", {
+            "asset": asset, "index": index, "time": end, "offset": period * count, "period": period,
+        }))
+
+    async def open_order(self, asset: str, direction: str, amount: float, expiry_s: int,
+                         timeout: float = 10) -> OrderResult:
+        if not self.authenticated:
+            raise ConnectionError("Non authentifié sur Pocket Option")
+        req_id = random.randint(10**8, 10**9)
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._order_waiters[req_id] = fut
+        await self._send(p.encode_event("openOrder", {
+            "asset": asset, "amount": round(float(amount), 2), "action": direction.lower(),
+            "isDemo": 1 if self.is_demo else 0, "requestId": req_id, "optionType": 100,
+            "time": int(expiry_s),
+        }))
+        try:
+            data = await asyncio.wait_for(fut, timeout)
+        finally:
+            self._order_waiters.pop(req_id, None)
+        return OrderResult(str(data.get("id", "")), _f(data.get("openPrice")), data)
+
+    # ------------------------------------------------------------------- état
+    def status(self) -> dict[str, Any]:
+        return {
+            "configured": self.env.has_credentials, "connected": self.connected,
+            "authenticated": self.authenticated, "region": self.region,
+            "account": "demo" if self.is_demo else "real", "balance": self.balance,
+            "last_message_at": self.last_message_at or None, "last_error": self.last_error,
+            "simulator": False,
+        }
+
+
+def _host(url: str) -> str:
+    return url.split("//", 1)[-1].split("/", 1)[0]
+
+
+def _f(x: Any) -> float | None:
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_close_payload(data: Any) -> list[dict[str, Any]]:
+    """successcloseOrder -> [{id, profit}] (format variable selon les versions)."""
+    deals: list[Any] = []
+    if isinstance(data, dict):
+        deals = data.get("deals") or [data]
+    elif isinstance(data, list):
+        deals = data
+    out = []
+    for d in deals:
+        if isinstance(d, dict) and "id" in d:
+            out.append({"id": str(d["id"]), "profit": _f(d.get("profit")), "close_price": _f(d.get("closePrice"))})
+    return out
+
+
+__all__ = ["PocketOptionClient", "OrderResult", "parse_close_payload"]

@@ -1,0 +1,121 @@
+"""Exécution des trades : paper (simulation), démo Pocket Option, réel (verrouillé).
+
+Le trading réel exige TROIS conditions :
+  1. PO_ALLOW_REAL_TRADING=true dans le .env ;
+  2. une confirmation explicite saisie dans l'interface pour la session en cours ;
+  3. le mode safe non déclenché (drawdown < seuil).
+"""
+from __future__ import annotations
+
+import logging
+import time
+from typing import Any
+
+from .db import Database
+from .pocket.client import parse_close_payload
+
+log = logging.getLogger("trading")
+
+REAL_CONFIRMATION_PHRASE = "JE CONFIRME LE TRADING REEL"
+
+
+class Executor:
+    def __init__(self, db: Database, client, store, env):
+        self.db = db
+        self.client = client
+        self.store = store
+        self.env = env
+        self.real_confirmed = False
+
+    # ------------------------------------------------------------ réel
+    def confirm_real(self, phrase: str) -> None:
+        if not self.env.allow_real:
+            raise PermissionError("Trading réel désactivé : PO_ALLOW_REAL_TRADING=false dans le .env")
+        if phrase.strip().upper() != REAL_CONFIRMATION_PHRASE:
+            raise PermissionError(f"Phrase de confirmation incorrecte (attendu : « {REAL_CONFIRMATION_PHRASE} »)")
+        self.real_confirmed = True
+
+    def real_allowed(self) -> bool:
+        return self.env.allow_real and self.real_confirmed
+
+    # ------------------------------------------------------------ prix
+    def current_price(self, asset: str, fallback: float | None = None) -> float | None:
+        """Prix de règlement : prix Pocket Option si disponible (c'est lui qui fait foi chez le broker)."""
+        last = self.store.last_price(asset)
+        if last and time.time() - last[0] < 120:
+            return last[1]
+        return fallback
+
+    # ------------------------------------------------------------ ouverture
+    async def open(self, *, mode: str, signal: dict[str, Any], signal_id: int | None, amount: float,
+                   price_fallback: float | None) -> dict[str, Any]:
+        if mode == "real" and not self.real_allowed():
+            raise PermissionError("Trading réel non confirmé")
+        now = time.time()
+        expiry_s = signal["expiry_min"] * 60
+        trade = {
+            "signal_id": signal_id, "opened_at": now, "expires_at": now + expiry_s,
+            "asset": signal["asset"], "kind": signal["kind"], "source": signal["source"], "mode": mode,
+            "direction": signal["direction"], "expiry_min": signal["expiry_min"], "amount": amount,
+            "payout": signal.get("payout") or 0, "confidence": signal["confidence"],
+            "entry_price": self.current_price(signal["asset"], price_fallback),
+        }
+        if mode in ("demo", "real"):
+            await self.client.set_demo(mode == "demo")
+            res = await self.client.open_order(signal["asset"], signal["direction"], amount, expiry_s)
+            trade["broker_id"] = res.broker_id
+            if res.open_price:
+                trade["entry_price"] = res.open_price
+        if trade["entry_price"] is None:
+            raise RuntimeError("Prix d'entrée indisponible")
+        trade["id"] = self.db.insert_trade(trade)
+        log.info("Trade %s ouvert : %s %s %s x%s", mode, trade["asset"], trade["direction"],
+                 trade["expiry_min"], amount)
+        return trade
+
+    # ------------------------------------------------------------ clôture
+    def _settle(self, t: dict[str, Any], exit_price: float, profit: float | None = None) -> dict[str, Any]:
+        entry = t["entry_price"]
+        if profit is not None and t["mode"] != "paper":
+            # profit renvoyé par le broker : > 0 gagnant, == 0 perdant (sauf égalité de prix)
+            if exit_price == entry:
+                result, pnl = "draw", 0.0
+            elif profit > 0:
+                result, pnl = "win", round(t["amount"] * t["payout"] / 100, 2)
+            else:
+                result, pnl = "loss", -t["amount"]
+        elif exit_price == entry:
+            result, pnl = "draw", 0.0
+        elif (exit_price > entry) == (t["direction"] == "CALL"):
+            result, pnl = "win", round(t["amount"] * t["payout"] / 100, 2)
+        else:
+            result, pnl = "loss", -t["amount"]
+        fields = {"closed_at": time.time(), "exit_price": exit_price, "result": result, "pnl": pnl}
+        self.db.update_trade(t["id"], **fields)
+        return {**t, **fields}
+
+    def on_broker_close(self, data: Any) -> list[dict[str, Any]]:
+        closed = []
+        by_broker = {t["broker_id"]: t for t in self.db.open_trades() if t.get("broker_id")}
+        for d in parse_close_payload(data):
+            t = by_broker.get(d["id"])
+            if t:
+                exit_price = d["close_price"] or self.current_price(t["asset"], t["entry_price"])
+                closed.append(self._settle(t, exit_price, d["profit"]))
+        return closed
+
+    def resolve_expired(self, price_lookup) -> list[dict[str, Any]]:
+        """Paper : clôture à l'expiration. Démo/réel : repli si le broker n'a rien renvoyé après 90 s."""
+        now = time.time()
+        closed = []
+        for t in self.db.open_trades():
+            grace = 1 if t["mode"] == "paper" else 90
+            if now < t["expires_at"] + grace:
+                continue
+            price = self.current_price(t["asset"]) or price_lookup(t["asset"])
+            if price is None:
+                if now > t["expires_at"] + 600:
+                    self.db.update_trade(t["id"], closed_at=now, result="draw", pnl=0.0)
+                continue
+            closed.append(self._settle(t, price))
+        return closed

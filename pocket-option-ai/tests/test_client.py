@@ -1,0 +1,101 @@
+"""Client Pocket Option contre un faux serveur socket.io local."""
+import asyncio
+import json
+
+from aiohttp import web
+
+from app.config import EnvSettings
+from app.data.candles import CandleStore
+from app.pocket.client import PocketOptionClient
+
+
+async def fake_server(received, kick_first=False):
+    state = {"conns": 0}
+
+    async def handler(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        state["conns"] += 1
+        await ws.send_str('0{"sid":"s1","pingInterval":25000,"pingTimeout":20000}')
+        async for msg in ws:
+            received.append(msg.data)
+            if msg.data == "40":
+                await ws.send_str('40{"sid":"n1"}')
+            elif msg.data.startswith('42["auth"'):
+                if kick_first and state["conns"] == 1:
+                    await ws.close()
+                    break
+                await ws.send_str('451-["successauth",{"_placeholder":true,"num":0}]')
+                await ws.send_bytes(json.dumps({"id": "x"}).encode())
+                await ws.send_str('451-["updateAssets",{"_placeholder":true,"num":0}]')
+                await ws.send_bytes(json.dumps([[1, "EURUSD_otc", "EUR/USD OTC", "currency", 2, 92, 0, 0, 0, 1, 0, 0, [], 0, True]]).encode())
+                await ws.send_str('451-["updateStream",{"_placeholder":true,"num":0}]')
+                await ws.send_bytes(json.dumps([["EURUSD_otc", 1700000000.1, 1.0815]]).encode())
+                await ws.send_str("2")
+            elif msg.data.startswith('42["openOrder"'):
+                req = json.loads(msg.data[2:])[1]
+                await ws.send_str('451-["successopenOrder",{"_placeholder":true,"num":0}]')
+                await ws.send_bytes(json.dumps({"id": "deal-1", "openPrice": 1.0815, "requestId": req["requestId"]}).encode())
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/socket.io/", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    return runner, f"ws://127.0.0.1:{port}/socket.io/?EIO=4&transport=websocket", state
+
+
+async def wait_for(cond, timeout=8):
+    for _ in range(int(timeout * 20)):
+        if cond():
+            return True
+        await asyncio.sleep(0.05)
+    return False
+
+
+async def test_handshake_auth_ticks_and_order():
+    received = []
+    runner, url, _ = await fake_server(received)
+    env = EnvSettings(ssid="SECRET", uid=123, is_demo=True, ws_urls=[url])
+    store = CandleStore()
+    c = PocketOptionClient(env, store)
+    c.start()
+    try:
+        assert await wait_for(lambda: c.authenticated and "EURUSD_otc" in c.assets and store.last_price("EURUSD_otc"))
+        auth = next(m for m in received if m.startswith('42["auth"'))
+        assert '"session":"SECRET"' in auth and '"isDemo":1' in auth and '"uid":123' in auth
+        assert c.assets["EURUSD_otc"]["payout"] == 92
+        assert store.last_price("EURUSD_otc")[1] == 1.0815
+        assert await wait_for(lambda: "3" in received)  # pong
+        res = await c.open_order("EURUSD_otc", "CALL", 1, 60)
+        assert res.broker_id == "deal-1" and res.open_price == 1.0815
+        order = next(m for m in received if m.startswith('42["openOrder"'))
+        assert '"action":"call"' in order and '"isDemo":1' in order
+    finally:
+        await c.stop()
+        await runner.cleanup()
+
+
+async def test_reconnects_after_drop(monkeypatch):
+    received = []
+    runner, url, state = await fake_server(received, kick_first=True)
+    import app.pocket.client as mod
+
+    real_sleep = asyncio.sleep
+
+    async def fast_sleep(_):
+        await real_sleep(0.01)
+
+    env = EnvSettings(ssid="S", uid=1, ws_urls=[url])
+    c = PocketOptionClient(env, CandleStore())
+    monkeypatch.setattr(mod.asyncio, "sleep", fast_sleep)
+    c.start()
+    try:
+        assert await wait_for(lambda: c.authenticated)
+        assert state["conns"] >= 2
+    finally:
+        await c.stop()
+        await runner.cleanup()

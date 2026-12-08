@@ -1,0 +1,213 @@
+"""Configuration : secrets depuis l'environnement, réglages modifiables depuis l'UI.
+
+Les secrets (SSID, tokens) ne sont JAMAIS écrits en base ni renvoyés par l'API.
+Les réglages fonctionnels (poids, seuils, risque…) sont stockés en SQLite (JSON).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+from dotenv import load_dotenv
+from pydantic import BaseModel, Field, field_validator
+
+load_dotenv()
+
+DEFAULT_WS_URLS_DEMO = [
+    "wss://demo-api-eu.po.market/socket.io/?EIO=4&transport=websocket",
+    "wss://try-demo-eu.po.market/socket.io/?EIO=4&transport=websocket",
+]
+DEFAULT_WS_URLS_REAL = [
+    "wss://api-eu.po.market/socket.io/?EIO=4&transport=websocket",
+    "wss://api-sc.po.market/socket.io/?EIO=4&transport=websocket",
+    "wss://api-hk.po.market/socket.io/?EIO=4&transport=websocket",
+    "wss://api-spb.po.market/socket.io/?EIO=4&transport=websocket",
+    "wss://api-fr.po.market/socket.io/?EIO=4&transport=websocket",
+    "wss://api-us-north.po.market/socket.io/?EIO=4&transport=websocket",
+]
+
+
+def _bool(v: str | None, default: bool = False) -> bool:
+    if v is None or v == "":
+        return default
+    return v.strip().lower() in {"1", "true", "yes", "on", "oui"}
+
+
+@dataclass
+class EnvSettings:
+    """Valeurs issues de l'environnement (.env). Lecture seule à l'exécution."""
+
+    ssid: str = ""
+    uid: int = 0
+    is_demo: bool = True
+    allow_real: bool = False
+    ws_urls: list[str] = field(default_factory=list)
+    simulator: bool = False
+    host: str = "127.0.0.1"
+    port: int = 8000
+    api_token: str = ""
+    db_path: str = "data/trading.db"
+    timezone: str = "Europe/Paris"
+
+    @classmethod
+    def load(cls) -> "EnvSettings":
+        raw_ssid = os.getenv("PO_SSID", "").strip()
+        ssid_file = os.getenv("PO_SSID_FILE", "").strip()
+        if not raw_ssid and ssid_file and Path(ssid_file).is_file():
+            raw_ssid = Path(ssid_file).read_text(encoding="utf-8").strip()
+        uid_env = os.getenv("PO_UID", "").strip()
+        is_demo = _bool(os.getenv("PO_IS_DEMO"), True)
+        session, uid, demo_from_msg = parse_ssid(raw_ssid)
+        uid_val = int(uid_env) if uid_env.isdigit() else (uid or 0)
+        if demo_from_msg is not None and os.getenv("PO_IS_DEMO") in (None, ""):
+            is_demo = demo_from_msg
+        urls = [u.strip() for u in os.getenv("PO_WS_URLS", "").split(",") if u.strip()]
+        return cls(
+            ssid=session,
+            uid=uid_val,
+            is_demo=is_demo,
+            allow_real=_bool(os.getenv("PO_ALLOW_REAL_TRADING"), False),
+            ws_urls=urls,
+            simulator=_bool(os.getenv("PO_SIMULATOR"), False),
+            host=os.getenv("APP_HOST", "127.0.0.1"),
+            port=int(os.getenv("APP_PORT", "8000")),
+            api_token=os.getenv("APP_API_TOKEN", ""),
+            db_path=os.getenv("APP_DB_PATH", "data/trading.db"),
+            timezone=os.getenv("APP_TIMEZONE", "Europe/Paris"),
+        )
+
+    def urls_for(self, demo: bool) -> list[str]:
+        if self.ws_urls:
+            return self.ws_urls
+        return DEFAULT_WS_URLS_DEMO if demo else DEFAULT_WS_URLS_REAL
+
+    @property
+    def has_credentials(self) -> bool:
+        return bool(self.ssid) and self.uid > 0
+
+
+def parse_ssid(raw: str) -> tuple[str, int | None, bool | None]:
+    """Accepte soit la session seule, soit le message complet 42["auth",{...}]."""
+    if not raw:
+        return "", None, None
+    m = re.match(r'^\s*42(\[.*\])\s*$', raw, re.S)
+    if m:
+        try:
+            payload = json.loads(m.group(1))
+            data = payload[1]
+            return str(data.get("session", "")), data.get("uid"), bool(data.get("isDemo", 1))
+        except (ValueError, IndexError, AttributeError):
+            pass
+    return raw, None, None
+
+
+# ---------------------------------------------------------------------------
+# Réglages modifiables depuis l'interface (persistés en SQLite)
+# ---------------------------------------------------------------------------
+
+INDICATORS = ["rsi", "macd", "ema", "bollinger", "atr", "rvol"]
+
+
+class AnalysisProfile(BaseModel):
+    """Profil d'analyse ; un pour l'OTC, un pour le marché réel (Yahoo)."""
+
+    weights: dict[str, float] = Field(
+        default_factory=lambda: {
+            "rsi": 20, "macd": 20, "ema": 20, "bollinger": 15, "atr": 10, "rvol": 15, "ml": 0,
+        }
+    )
+    call_threshold: float = Field(70, ge=50, le=100)
+    put_threshold: float = Field(30, ge=0, le=50)
+    min_confidence: float = Field(70, ge=50, le=100)
+    min_aligned: int = Field(4, ge=1, le=7)
+    lookback: int = Field(150, ge=50, le=1000)
+    regime_filter: bool = True
+    adx_trend_level: float = Field(25, ge=10, le=50)
+    mtf_confirm: bool = True
+    min_atr_pct: float = Field(0.003, ge=0, le=5, description="ATR minimum en % du prix")
+    rsi_period: int = 14
+    rsi_overbought: float = 70
+    rsi_oversold: float = 30
+
+    @field_validator("weights")
+    @classmethod
+    def _non_negative(cls, v: dict[str, float]) -> dict[str, float]:
+        return {k: max(0.0, float(x)) for k, x in v.items()}
+
+
+class RiskSettings(BaseModel):
+    daily_loss_limit_pct: float = Field(5, ge=0.1, le=100)
+    max_trades_per_day: int = Field(10, ge=1, le=500)
+    stake_mode: Literal["fixed", "percent"] = "fixed"
+    stake_fixed: float = Field(1, ge=1)
+    stake_percent: float = Field(1, ge=0.1, le=10)
+    max_consecutive_losses: int = Field(3, ge=1, le=50)
+    pause_minutes: int = Field(60, ge=1, le=1440)
+    min_payout: float = Field(80, ge=0, le=100)
+    max_data_age_s: int = Field(180, ge=10, le=3600)
+    max_price_deviation_pct: float = Field(0.10, ge=0.001, le=10)
+    safe_mode_drawdown_pct: float = Field(15, ge=1, le=100)
+    paper_start_balance: float = Field(1000, ge=10)
+
+
+class NotificationSettings(BaseModel):
+    browser: bool = True
+    telegram: bool = False
+    email: bool = False
+    discord: bool = False
+    sms: bool = False
+    min_confidence: float = Field(70, ge=0, le=100, description="Mode silencieux en dessous")
+    result_alerts: bool = True
+    payout_alerts: bool = False
+    payout_alert_threshold: float = Field(90, ge=50, le=100)
+
+
+class TradingSettings(BaseModel):
+    mode: Literal["paper", "demo", "real"] = "paper"
+    auto_trade: bool = False
+    expiries: list[int] = Field(default_factory=lambda: [1, 5])
+    watchlist: list[str] = Field(
+        default_factory=lambda: ["EURUSD_otc", "GBPUSD_otc", "EURUSD", "GBPUSD", "BTCUSD"]
+    )
+    scan_interval_s: int = Field(15, ge=5, le=300)
+    yahoo_poll_s: int = Field(30, ge=15, le=300)
+    # expiration (min) -> période des bougies (s) et période de confirmation (s)
+    timeframes: dict[str, list[int]] = Field(
+        default_factory=lambda: {"1": [60, 300], "3": [60, 300], "5": [300, 900], "15": [900, 3600]}
+    )
+
+    @field_validator("expiries")
+    @classmethod
+    def _valid_exp(cls, v: list[int]) -> list[int]:
+        bad = [x for x in v if x not in (1, 3, 5, 15)]
+        if bad:
+            raise ValueError(f"Expirations autorisées : 1, 3, 5, 15 (reçu {bad})")
+        return sorted(set(v))
+
+
+class Settings(BaseModel):
+    profiles: dict[str, AnalysisProfile] = Field(
+        default_factory=lambda: {"otc": AnalysisProfile(), "real": AnalysisProfile()}
+    )
+    risk: RiskSettings = Field(default_factory=RiskSettings)
+    notifications: NotificationSettings = Field(default_factory=NotificationSettings)
+    trading: TradingSettings = Field(default_factory=TradingSettings)
+    symbol_map: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_SYMBOL_MAP))
+
+    def profile_for(self, kind: str) -> AnalysisProfile:
+        return self.profiles.get(kind) or AnalysisProfile()
+
+
+# Table de correspondance Pocket Option -> Yahoo Finance (modifiable dans l'UI)
+DEFAULT_SYMBOL_MAP: dict[str, str] = {
+    "EURUSD": "EURUSD=X", "GBPUSD": "GBPUSD=X", "USDJPY": "JPY=X", "AUDUSD": "AUDUSD=X",
+    "USDCAD": "CAD=X", "USDCHF": "CHF=X", "NZDUSD": "NZDUSD=X", "EURGBP": "EURGBP=X",
+    "EURJPY": "EURJPY=X", "GBPJPY": "GBPJPY=X", "AUDCAD": "AUDCAD=X", "EURCHF": "EURCHF=X",
+    "XAUUSD": "GC=F", "XAGUSD": "SI=F", "BTCUSD": "BTC-USD", "ETHUSD": "ETH-USD",
+    "LTCUSD": "LTC-USD", "SP500": "^GSPC", "NASUSD": "^IXIC", "F40EUR": "^FCHI",
+    "D30EUR": "^GDAXI", "#AAPL": "AAPL", "#MSFT": "MSFT", "#TSLA": "TSLA",
+}
