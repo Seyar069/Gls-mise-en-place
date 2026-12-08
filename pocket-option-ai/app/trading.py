@@ -74,23 +74,34 @@ class Executor:
         return trade
 
     # ------------------------------------------------------------ clôture
-    def _settle(self, t: dict[str, Any], exit_price: float, profit: float | None = None) -> dict[str, Any]:
-        entry = t["entry_price"]
+    def _settle(self, t: dict[str, Any], exit_price: float, profit: float | None = None,
+                open_price: float | None = None) -> dict[str, Any]:
+        entry = open_price or t["entry_price"]
+        fields: dict[str, Any] = {}
         if profit is not None and t["mode"] != "paper":
-            # profit renvoyé par le broker : > 0 gagnant, == 0 perdant (sauf égalité de prix)
-            if exit_price == entry:
+            # Le montant renvoyé par Pocket Option fait foi (pas le payout noté au signal).
+            amount = t["amount"]
+            if profit > amount + 0.005:          # retour brut (mise + gain)
+                result, pnl = "win", round(profit - amount, 2)
+            elif abs(profit - amount) <= 0.005:  # mise remboursée : égalité
                 result, pnl = "draw", 0.0
-            elif profit > 0:
-                result, pnl = "win", round(t["amount"] * t["payout"] / 100, 2)
+            elif profit > 0:                     # gain net
+                result, pnl = "win", round(profit, 2)
+            elif profit == 0 and open_price and exit_price == open_price:
+                result, pnl = "draw", 0.0
             else:
-                result, pnl = "loss", -t["amount"]
+                result, pnl = "loss", round(max(profit, -amount) if profit < 0 else -amount, 2)
+            if result == "win" and amount:
+                fields["payout"] = round(pnl / amount * 100, 1)
+            if open_price:
+                fields["entry_price"] = open_price
         elif exit_price == entry:
             result, pnl = "draw", 0.0
         elif (exit_price > entry) == (t["direction"] == "CALL"):
             result, pnl = "win", round(t["amount"] * t["payout"] / 100, 2)
         else:
             result, pnl = "loss", -t["amount"]
-        fields = {"closed_at": time.time(), "exit_price": exit_price, "result": result, "pnl": pnl}
+        fields.update({"closed_at": time.time(), "exit_price": exit_price, "result": result, "pnl": pnl})
         self.db.update_trade(t["id"], **fields)
         return {**t, **fields}
 
@@ -101,7 +112,7 @@ class Executor:
             t = by_broker.get(d["id"])
             if t:
                 exit_price = d["close_price"] or self.current_price(t["asset"], t["entry_price"])
-                closed.append(self._settle(t, exit_price, d["profit"]))
+                closed.append(self._settle(t, exit_price, d["profit"], d.get("open_price")))
         return closed
 
     def resolve_expired(self, price_lookup) -> list[dict[str, Any]]:
@@ -117,5 +128,8 @@ class Executor:
                 if now > t["expires_at"] + 600:
                     self.db.update_trade(t["id"], closed_at=now, result="draw", pnl=0.0)
                 continue
+            if t["mode"] != "paper":
+                log.warning("Trade %s #%s : pas de résultat Pocket Option, clôture estimée sur le prix local",
+                            t["mode"], t["id"])
             closed.append(self._settle(t, price))
         return closed

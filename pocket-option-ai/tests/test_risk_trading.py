@@ -95,3 +95,26 @@ async def test_paper_trade_lifecycle():
     store.apply_tick("EURUSD_otc", time.time(), 1.1010)
     closed = ex.resolve_expired(lambda a: None)
     assert closed[0]["result"] == "win" and closed[0]["pnl"] == 9.0
+
+
+@pytest.mark.parametrize("profit,result,pnl,payout", [
+    (0.92, "win", 0.92, 92.0),    # gain net
+    (1.85, "win", 0.85, 85.0),    # retour brut (mise + gain)
+    (1.0, "draw", 0.0, 80),       # mise remboursée
+    (0.0, "loss", -1.0, 80),
+    (-1.0, "loss", -1.0, 80),
+])
+def test_broker_close_uses_pocket_option_profit(profit, result, pnl, payout):
+    db = Database(":memory:")
+    now = time.time()
+    tid = db.insert_trade({"opened_at": now - 70, "expires_at": now - 10, "asset": "GBPUSD_otc",
+                           "kind": "otc", "source": "pocket_option", "mode": "demo", "direction": "CALL",
+                           "expiry_min": 1, "amount": 1, "payout": 80, "entry_price": 1.25,
+                           "broker_id": "abc"})
+    ex = Executor(db, None, CandleStore(), None)
+    closed = ex.on_broker_close({"deals": [{"id": "abc", "profit": profit, "closePrice": 1.2501,
+                                            "openPrice": 1.2502}]})
+    assert len(closed) == 1
+    t = db.get_trade(tid)
+    assert (t["result"], t["pnl"], t["payout"]) == (result, pnl, payout)
+    assert t["entry_price"] == 1.2502

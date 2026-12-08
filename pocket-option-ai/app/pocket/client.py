@@ -359,7 +359,8 @@ def parse_close_payload(data: Any) -> list[dict[str, Any]]:
     out = []
     for d in deals:
         if isinstance(d, dict) and "id" in d:
-            out.append({"id": str(d["id"]), "profit": _f(d.get("profit")), "close_price": _f(d.get("closePrice"))})
+            out.append({"id": str(d["id"]), "profit": _f(d.get("profit")), "close_price": _f(d.get("closePrice")),
+                        "open_price": _f(d.get("openPrice"))})
     return out
 
 
