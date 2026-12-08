@@ -56,6 +56,7 @@ class PocketOptionClient:
         self.region: str | None = None
         self.last_message_at: float = 0
         self.last_error: str | None = None
+        self.time_offset: float = 0.0  # décalage horaire des timestamps Pocket Option (s)
         self.subscriptions: set[str] = set()
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._task: asyncio.Task | None = None
@@ -191,7 +192,7 @@ class PocketOptionClient:
                 await self._ws.close()
         elif event == "updateStream":
             for asset, ts, price in p.parse_ticks(data):
-                self.store.apply_tick(asset, ts, price)
+                self.store.apply_tick(asset, self._fix_tick_time(ts), price)
         elif event == "updateAssets":
             for a in p.parse_assets(data):
                 self.assets[a["symbol"]] = a
@@ -217,12 +218,39 @@ class PocketOptionClient:
         if not asset or not period:
             return
         period = int(period)
+        shift = self._history_shift([c["time"] for c in h["candles"]] + [t for t, _ in h["ticks"]])
+        if shift:
+            h["candles"] = [{**c, "time": c["time"] - shift} for c in h["candles"]]
+            h["ticks"] = [(t - shift, px) for t, px in h["ticks"]]
         if h["candles"]:
             self.store.set_history(asset, period, h["candles"])
         if h["ticks"]:
             self.store.history_from_ticks(asset, period, h["ticks"])
         if period != 60 and h["ticks"]:
             self.store.history_from_ticks(asset, 60, h["ticks"])
+
+    def _fix_tick_time(self, ts: float) -> float:
+        """Les ticks sont temps réel : un écart de plus de 10 min avec l'horloge = fuseau horaire.
+        Pocket Option décale ses timestamps selon le fuseau du profil ; on le retire (pas de 15 min)."""
+        drift = ts - time.time()
+        if abs(drift) > 600:
+            offset = round(drift / 900) * 900
+            if offset != self.time_offset:
+                log.info("Décalage horaire Pocket Option détecté : %+.0f s (corrigé)", offset)
+                self.time_offset = offset
+        elif abs(self.time_offset) > 0 and abs(drift) < 120:
+            self.time_offset = 0.0
+        return ts - self.time_offset
+
+    def _history_shift(self, times: list[float]) -> float:
+        if not times:
+            return 0.0
+        drift = max(times) - time.time()
+        if drift > 600:  # historique « dans le futur » : forcément décalé
+            return round(drift / 900) * 900
+        if self.time_offset and abs(drift - self.time_offset) < 3600:
+            return self.time_offset  # même décalage que celui mesuré sur les ticks
+        return 0.0
 
     def _resolve_order(self, data: Any, error: Any) -> None:
         req_id = data.get("requestId") if isinstance(data, dict) else None

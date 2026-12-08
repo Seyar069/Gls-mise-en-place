@@ -99,3 +99,15 @@ async def test_reconnects_after_drop(monkeypatch):
     finally:
         await c.stop()
         await runner.cleanup()
+
+
+def test_timezone_offset_corrected():
+    import time as _t
+    store = CandleStore()
+    c = PocketOptionClient(EnvSettings(ssid="S", uid=1), store)
+    now = _t.time()
+    assert abs(c._fix_tick_time(now + 7200.4) - now) < 1 and c.time_offset == 7200
+    assert c._history_shift([now + 7100]) == 7200       # historique décalé pareil
+    assert c._history_shift([now - 86400 * 2]) == 0     # vrai historique ancien : intact
+    c2 = PocketOptionClient(EnvSettings(ssid="S", uid=1), store)
+    assert abs(c2._fix_tick_time(now - 3 * 3600) - now) < 1  # fuseau à l'ouest
