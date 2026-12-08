@@ -99,3 +99,14 @@ def test_backtest_runs(candles):
     res = run_backtest(candles(n=800, seed=7), AnalysisProfile(min_atr_pct=0), 60, 1, 85, higher_tf_s=300)
     assert res["bars"] == 800 and res["breakeven_win_rate"] == pytest.approx(54.05, 0.01)
     assert res["stats"]["trades"] >= 0
+
+
+def test_chart_api_parsing():
+    from app.data.yahoo import parse_chart_json
+    data = {"chart": {"error": None, "result": [{"timestamp": [1765188000, 1765188060],
+            "indicators": {"quote": [{"open": [1.1, 1.2], "high": [1.3, 1.25], "low": [1.0, 1.15],
+                                      "close": [1.2, None], "volume": [0, 0]}]}}]}}
+    df = normalize(parse_chart_json(data))
+    assert list(df["time"]) == [1765188000] and df["close"].iloc[0] == 1.2  # bougie vide retirée
+    with pytest.raises(RuntimeError):
+        parse_chart_json({"chart": {"error": {"description": "No data found"}, "result": None}})

@@ -85,3 +85,37 @@ dialog .row { display: flex; justify-content: flex-end; gap: 8px; }
 .toast b { display: block; margin-bottom: 4px; font-size: 13px; }
 #opps { max-height: 42vh; } #live-signals { max-height: 22vh; }
 .field.exp { grid-template-columns: 1fr auto; } .field.exp label { margin-left: 8px; white-space: nowrap; }
+
+/* ---------- Téléphone ---------- */
+@media (max-width: 760px) {
+  body { font-size: 13px; }
+  .topbar { padding: 8px 10px; gap: 8px; }
+  .brand { font-size: 15px; width: 100%; }
+  .pills { gap: 4px; }
+  .pill { font-size: 11px; padding: 2px 8px; }
+  .controls { width: 100%; justify-content: space-between; gap: 8px; }
+  .controls label { display: flex; align-items: center; gap: 4px; font-size: 12px; }
+  .controls select { padding: 3px 4px; }
+  #enable-notif { padding: 4px 8px; font-size: 12px; }
+  .banner { font-size: 11px; padding: 5px 10px; }
+  .tabs { overflow-x: auto; white-space: nowrap; padding: 6px 8px 0; scrollbar-width: none; }
+  .tabs button { flex: 0 0 auto; padding: 6px 10px; }
+  main { padding: 8px; }
+  .card { padding: 10px; border-radius: 8px; }
+  /* graphique et analyse d'abord, puis opportunités, puis liste des actifs */
+  .dash { display: flex; flex-direction: column; }
+  .dash .center { order: 1; } .dash .opps { order: 2; } .dash .assets { order: 3; }
+  .assets .list { max-height: 55vh; }
+  #opps { max-height: 40vh; } #live-signals { max-height: 30vh; }
+  .chart { height: 300px; }
+  .seg button { padding: 4px 7px; font-size: 12px; }
+  #analysis-panel .card-head button { padding: 8px 14px; }
+  .votes { grid-template-columns: 70px 1fr 42px 36px; }
+  .field { grid-template-columns: 1fr 110px 62px; gap: 6px; }
+  .field.exp, .field.check { grid-template-columns: 1fr auto; }
+  .form label { flex: 1 1 40%; }
+  .form input, .form select { width: 100%; }
+  #toasts { left: 8px; right: 8px; bottom: 8px; }
+  .toast { max-width: none; }
+  table { font-size: 11px; }
+}

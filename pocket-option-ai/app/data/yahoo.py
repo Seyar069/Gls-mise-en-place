@@ -21,10 +21,10 @@ log = logging.getLogger("yahoo")
 INTERVALS = {
     60: ("1m", "5d", None),
     180: ("1m", "5d", "3min"),
-    300: ("5m", "30d", None),
-    900: ("15m", "30d", None),
-    1800: ("30m", "30d", None),
-    3600: ("60m", "90d", None),
+    300: ("5m", "1mo", None),
+    900: ("15m", "1mo", None),
+    1800: ("30m", "1mo", None),
+    3600: ("60m", "3mo", None),
 }
 
 
@@ -73,6 +73,37 @@ def resample(df: pd.DataFrame, rule: str) -> pd.DataFrame:
     return r.reset_index(drop=True)
 
 
+CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+
+
+def parse_chart_json(data: dict) -> pd.DataFrame:
+    """Réponse de l'API chart Yahoo -> DataFrame au format yfinance (Open/High/Low/Close/Volume)."""
+    chart = (data or {}).get("chart") or {}
+    if chart.get("error"):
+        raise RuntimeError(f"Yahoo : {chart['error'].get('description') or chart['error']}")
+    result = (chart.get("result") or [None])[0]
+    if not result or not result.get("timestamp"):
+        return pd.DataFrame()
+    q = result["indicators"]["quote"][0]
+    idx = pd.to_datetime(result["timestamp"], unit="s", utc=True)
+    return pd.DataFrame({"Open": q.get("open"), "High": q.get("high"), "Low": q.get("low"),
+                         "Close": q.get("close"), "Volume": q.get("volume")}, index=idx)
+
+
+def download_chart_api(symbol: str, interval: str, period: str) -> pd.DataFrame:
+    """Repli sans yfinance : appel direct de l'API chart publique de Yahoo."""
+    import httpx
+
+    r = httpx.get(CHART_URL.format(symbol=symbol),
+                  params={"interval": interval, "range": period, "includePrePost": "false"},
+                  headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131 Mobile Safari/537.36"},
+                  timeout=15, follow_redirects=True)
+    if r.status_code == 429:
+        raise RuntimeError("rate-limit Yahoo (429)")
+    r.raise_for_status()
+    return parse_chart_json(r.json())
+
+
 class YahooFeed:
     def __init__(self, db: Database | None = None, min_poll_s: int = 15):
         self.db = db
@@ -81,8 +112,10 @@ class YahooFeed:
         self._locks: dict[tuple[str, int], asyncio.Lock] = {}
 
     def _download(self, symbol: str, interval: str, period: str) -> pd.DataFrame:
-        import yfinance as yf  # import paresseux (lent)
-
+        try:
+            import yfinance as yf  # import paresseux (lent)
+        except ImportError:  # ex. Termux/Android où yfinance ne s'installe pas
+            return download_chart_api(symbol, interval, period)
         return yf.Ticker(symbol).history(period=period, interval=interval, auto_adjust=False,
                                          prepost=False, raise_errors=True)
 
