@@ -143,13 +143,21 @@ function selectAsset(sym) {
 }
 
 // ------------------------------------------------------------------ graphique
+// Lightweight Charts affiche l'heure UTC par défaut : on force l'heure locale du téléphone.
+const pad2 = (n) => String(n).padStart(2, "0");
+const localTime = (t) => { const d = new Date(t * 1000); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
+const LOCAL_TIME = {
+  localization: { timeFormatter: (t) => { const d = new Date(t * 1000); return `${pad2(d.getDate())}/${pad2(d.getMonth() + 1)} ${localTime(t)}`; } },
+  tickMarkFormatter: (t, type) => { const d = new Date(t * 1000); return type < 3 ? `${pad2(d.getDate())}/${pad2(d.getMonth() + 1)}` : localTime(t); },
+};
 let chart, candleSeries, lines = {};
 function initChart() {
   if (!window.LightweightCharts) { $("#chart").innerHTML = '<p class="muted">Lightweight Charts indisponible (CDN bloqué ?)</p>'; return; }
   chart = LightweightCharts.createChart($("#chart"), {
     layout: { background: { color: "#121826" }, textColor: "#8a94a8" },
     grid: { vertLines: { color: "#1b2336" }, horzLines: { color: "#1b2336" } },
-    timeScale: { timeVisible: true, secondsVisible: false }, rightPriceScale: { borderColor: "#243049" },
+    localization: LOCAL_TIME.localization,
+    timeScale: { timeVisible: true, secondsVisible: false, tickMarkFormatter: LOCAL_TIME.tickMarkFormatter }, rightPriceScale: { borderColor: "#243049" },
     autoSize: true,
   });
   candleSeries = chart.addCandlestickSeries({ upColor: "#16a34a", downColor: "#dc2626", wickUpColor: "#16a34a", wickDownColor: "#dc2626", borderVisible: false, priceFormat: { type: "price", precision: 5, minMove: 0.00001 } });
@@ -270,7 +278,7 @@ async function loadPerf() {
   $("#perf-cards").innerHTML = card("Global", p.all) + card("OTC (Pocket Option)", p.otc) + card("Réel (Yahoo)", p.real);
   if (!window.LightweightCharts) return;
   if (!eqChart) {
-    eqChart = LightweightCharts.createChart($("#equity"), { layout: { background: { color: "#121826" }, textColor: "#8a94a8" }, grid: { vertLines: { color: "#1b2336" }, horzLines: { color: "#1b2336" } }, timeScale: { timeVisible: true }, autoSize: true });
+    eqChart = LightweightCharts.createChart($("#equity"), { layout: { background: { color: "#121826" }, textColor: "#8a94a8" }, grid: { vertLines: { color: "#1b2336" }, horzLines: { color: "#1b2336" } }, localization: LOCAL_TIME.localization, timeScale: { timeVisible: true, tickMarkFormatter: LOCAL_TIME.tickMarkFormatter }, autoSize: true });
     eqSeries.all = eqChart.addLineSeries({ color: "#e5e9f2", lineWidth: 2 });
     eqSeries.otc = eqChart.addLineSeries({ color: "#a855f7", lineWidth: 1 });
     eqSeries.real = eqChart.addLineSeries({ color: "#0ea5e9", lineWidth: 1 });
