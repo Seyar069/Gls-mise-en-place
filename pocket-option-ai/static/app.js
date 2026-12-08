@@ -189,7 +189,7 @@ function renderAnalysis() {
   const dirCls = s.direction === "CALL" ? "CALL" : s.direction === "PUT" ? "PUT" : "NT";
   $("#chart-meta").innerHTML = `
     <span class="badge ${a.kind}">${a.kind === "otc" ? "OTC" : "Réel"}</span>
-    <span>Source : <b>${SRC[a.source]}</b>${d.yahoo_symbol ? " (" + esc(d.yahoo_symbol) + ")" : ""}</span>
+    <span>Source : <b>${SRC[a.source]}</b>${d.fallback ? " <span class=\"warn\">(repli, Yahoo indisponible)</span>" : d.yahoo_symbol ? " (" + esc(d.yahoo_symbol) + ")" : ""}</span>
     <span>Dernière mise à jour : ${fmtTime(d.last_update)}${d.age_s != null ? ` (âge ${fmt(d.age_s, 0)} s)` : ""}</span>
     <span>Payout : ${a.payout == null ? "—" : a.payout + "%"}</span>
     ${d.deviation_pct != null ? `<span>Écart Yahoo/PO : ${fmt(d.deviation_pct, 4)}%</span>` : ""}
@@ -363,6 +363,7 @@ function renderSettings() {
     `<div class="field exp"><span>Expirations analysées</span><span>${[1, 3, 5, 15].map((e) => `<label><input type="checkbox" data-exp="${e}" ${t.expiries.includes(e) ? "checked" : ""}> ${e} min</label>`).join(" ")}</span></div>` +
     range("trading.scan_interval_s", "Intervalle d'analyse (s)", 5, 120, 5, t.scan_interval_s) +
     range("trading.yahoo_poll_s", "Polling Yahoo (s, min 15)", 15, 300, 5, t.yahoo_poll_s) +
+    check("trading.real_fallback_pocket_option", "Paires réelles : utiliser les prix Pocket Option si Yahoo est indisponible", t.real_fallback_pocket_option) +
     `<h4>Actifs surveillés (un par ligne)</h4><textarea id="watchlist" rows="5">${esc(t.watchlist.join("\n"))}</textarea>`;
   $("#symbol-map").value = Object.entries(s.symbol_map).map(([k, v]) => `${k} = ${v}`).join("\n");
 

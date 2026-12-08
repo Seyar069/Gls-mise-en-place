@@ -54,6 +54,8 @@ class MarketSnapshot:
     deviation_pct: float | None = None
     warnings: list[str] = field(default_factory=list)
     blocked: str | None = None  # raison de NO TRADE forcé
+    yahoo_unavailable: bool = False  # Yahoo vide, en erreur ou trop ancien
+    fallback: bool = False  # données Pocket Option utilisées à la place de Yahoo
 
     def meta(self) -> dict[str, Any]:
         return {
@@ -63,6 +65,7 @@ class MarketSnapshot:
             "yahoo_symbol": self.yahoo_symbol, "po_price": self.po_price, "yahoo_price": self.yahoo_price,
             "deviation_pct": None if self.deviation_pct is None else round(self.deviation_pct, 4),
             "warnings": self.warnings, "blocked": self.blocked, "bars": len(self.df),
+            "fallback": self.fallback,
         }
 
 
@@ -73,11 +76,30 @@ class DataRouter:
 
     async def snapshot(self, asset: str, timeframe_s: int, higher_tf_s: int | None, *,
                        symbol_map: dict[str, str], max_age_s: int, max_dev_pct: float,
-                       yahoo_poll_s: int = 30, lookback: int = 300) -> MarketSnapshot:
+                       yahoo_poll_s: int = 30, lookback: int = 300,
+                       fallback_po: bool = False) -> MarketSnapshot:
         if is_otc(asset):
             return self._otc(asset, timeframe_s, higher_tf_s, max_age_s, lookback)
-        return await self._real(asset, timeframe_s, higher_tf_s, symbol_map, max_age_s, max_dev_pct,
+        snap = await self._real(asset, timeframe_s, higher_tf_s, symbol_map, max_age_s, max_dev_pct,
                                 yahoo_poll_s, lookback)
+        if fallback_po and snap.market_open and snap.yahoo_unavailable:
+            return self._po_fallback(snap, timeframe_s, higher_tf_s, max_age_s, lookback)
+        return snap
+
+    def _po_fallback(self, snap: MarketSnapshot, tf: int, htf: int | None, max_age_s: int,
+                     lookback: int) -> MarketSnapshot:
+        """Yahoo indisponible : on analyse l'actif réel avec les prix Pocket Option.
+        La source est clairement indiquée ; le contrôle de cohérence Yahoo/PO est alors impossible."""
+        po = self._otc(snap.asset, tf, htf, max_age_s, lookback)
+        if po.df.empty or po.blocked:
+            return snap  # pas de données PO non plus : on garde le diagnostic Yahoo
+        po.kind = "real"
+        po.yahoo_symbol = snap.yahoo_symbol
+        po.market_open, po.market_note = snap.market_open, snap.market_note
+        po.warnings = [w for w in snap.warnings if w.startswith("Yahoo")] + [
+            "Repli Pocket Option : Yahoo indisponible, cohérence Yahoo/PO non vérifiée"]
+        po.fallback = True
+        return po
 
     def _otc(self, asset: str, tf: int, htf: int | None, max_age_s: int, lookback: int) -> MarketSnapshot:
         df = self.store.candles(asset, tf, n=lookback, closed_only=True)
@@ -103,6 +125,7 @@ class DataRouter:
         snap.market_open, snap.market_note = is_open, note
         if not ysym:
             snap.blocked = f"Aucun symbole Yahoo configuré pour {asset} (table de correspondance)"
+            snap.yahoo_unavailable = True
             return snap
         if not is_open:
             snap.blocked = note
@@ -120,12 +143,14 @@ class DataRouter:
             snap.warnings.append(f"Yahoo : {st.last_error}")
         if df.empty:
             snap.blocked = "Aucune donnée Yahoo disponible"
+            snap.yahoo_unavailable = True
             return snap
         snap.last_update = st.fetched_at or None
         snap.age_s = self.yahoo.data_age_s(df, tf)
         snap.yahoo_price = float(df["close"].iloc[-1])
         if snap.age_s is not None and snap.age_s > max_age_s:
             snap.blocked = f"Donnée Yahoo trop ancienne ({snap.age_s:.0f}s > {max_age_s}s)"
+            snap.yahoo_unavailable = True
         # contrôle de cohérence avec le prix affiché par Pocket Option (même actif non-OTC)
         po = self.store.last_price(asset)
         if po and time.time() - po[0] < 120:

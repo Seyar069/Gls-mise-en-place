@@ -175,6 +175,8 @@ class TradingSettings(BaseModel):
     )
     scan_interval_s: int = Field(15, ge=5, le=300)
     yahoo_poll_s: int = Field(30, ge=15, le=300)
+    # paires réelles : si Yahoo est indisponible (ex. bloqué sur réseau mobile), analyser avec les prix PO
+    real_fallback_pocket_option: bool = True
     # expiration (min) -> période des bougies (s) et période de confirmation (s)
     timeframes: dict[str, list[int]] = Field(
         default_factory=lambda: {"1": [60, 300], "3": [60, 300], "5": [300, 900], "15": [900, 3600]}

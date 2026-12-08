@@ -114,7 +114,8 @@ class TradingApp:
         periods = sorted({p for e in self.settings.trading.expiries for p in tfs[str(e)]} | {60})
         for asset in self.settings.trading.watchlist:
             # actifs non-OTC aussi : le prix Pocket Option sert au contrôle de cohérence
-            await self.client.subscribe(asset, periods if is_otc(asset) else [60])
+            # (toutes les périodes aussi pour les paires réelles : repli si Yahoo est indisponible)
+            await self.client.subscribe(asset, periods)
 
     def save_settings(self, new: Settings) -> None:
         if new.trading.mode == "real" and not self.executor.real_allowed():
@@ -148,6 +149,7 @@ class TradingApp:
             max_age_s=self.settings.risk.max_data_age_s,
             max_dev_pct=self.settings.risk.max_price_deviation_pct,
             yahoo_poll_s=self.settings.trading.yahoo_poll_s, lookback=prof.lookback + 60,
+            fallback_po=self.settings.trading.real_fallback_pocket_option,
         )
 
     async def analyze(self, asset: str, expiry: int) -> dict[str, Any]:
@@ -334,11 +336,15 @@ class TradingApp:
             source = "pocket_option"
         else:
             ysym = self.settings.symbol_map.get(asset)
-            if not ysym:
-                return {"candles": [], "source": "yahoo", "error": "Symbole Yahoo inconnu"}
-            df, _ = await self.yahoo.candles(ysym, tf, self.settings.trading.yahoo_poll_s)
-            df = df.tail(n)
+            df = pd.DataFrame()
+            if ysym:
+                df, _ = await self.yahoo.candles(ysym, tf, self.settings.trading.yahoo_poll_s)
+                df = df.tail(n)
             source = "yahoo"
+            if df.empty and self.settings.trading.real_fallback_pocket_option:
+                df, source = self.store.candles(asset, tf, n=n), "pocket_option"
+            if df.empty and not ysym:
+                return {"candles": [], "source": "yahoo", "error": "Symbole Yahoo inconnu"}
         overlays: dict[str, list] = {}
         if len(df) >= 30:
             fr = compute_frame(df.reset_index(drop=True), self.settings.profile_for(kind_of(asset)))

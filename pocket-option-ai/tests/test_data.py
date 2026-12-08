@@ -125,3 +125,26 @@ async def test_yahoo_global_pause_on_429():
     await feed.candles("EURUSD=X", 60)
     _, st = await feed.candles("GBPUSD=X", 60)  # autre symbole : ne doit PAS interroger Yahoo
     assert calls == ["EURUSD=X"] and feed.cooldown_until > time.time() + 50 and "pause" in st.last_error
+
+
+async def test_real_pair_falls_back_to_pocket_option(candles, monkeypatch):
+    monkeypatch.setattr("app.data.router.is_market_open", lambda a, s: (True, "ouvert"))
+
+    class DeadYahoo:
+        async def candles(self, symbol, tf, poll=None):
+            return pd.DataFrame(columns=["time", "open", "high", "low", "close", "volume"]), \
+                FetchState(last_error="Yahoo refuse les requêtes (429)")
+
+    store = CandleStore()
+    store.track("EURUSD", 60)
+    now = time.time()
+    for i in range(120):
+        store.apply_tick("EURUSD", now - (120 - i) * 60, 1.1 + i * 1e-4)
+    store.apply_tick("EURUSD", now, 1.112)
+    router = DataRouter(store, DeadYahoo())
+    args = dict(symbol_map=DEFAULT_SYMBOL_MAP, max_age_s=300, max_dev_pct=0.1)
+    off = await router.snapshot("EURUSD", 60, None, **args)
+    assert off.source == "yahoo" and off.blocked
+    on = await router.snapshot("EURUSD", 60, None, fallback_po=True, **args)
+    assert on.source == "pocket_option" and on.kind == "real" and on.fallback and on.blocked is None
+    assert len(on.df) > 100 and any("Repli" in w for w in on.warnings)

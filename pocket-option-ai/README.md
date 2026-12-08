@@ -112,7 +112,10 @@ seul signal est émis par bougie, actif et expiration.
 - Hors séance (week-end forex, nuit pour les indices…) : aucun signal.
 - Si la dernière donnée Yahoo est trop ancienne, ou si son prix s'écarte trop du prix Pocket Option
   pour le même actif, le signal passe en **NO TRADE** avec un avertissement.
-- Le prix Pocket Option d'un actif réel sert **uniquement** à ce contrôle : il n'entre jamais dans
+- **Repli Pocket Option** (réglage activé par défaut) : si Yahoo est indisponible (bloqué sur certains
+  réseaux mobiles, rate-limit…), l'actif réel est analysé avec les prix Pocket Option. La source affichée
+  devient « Pocket Option (repli) » et le contrôle de cohérence Yahoo/PO est alors impossible.
+- Hors repli, le prix Pocket Option d'un actif réel sert **uniquement** à ce contrôle : il n'entre jamais dans
   le calcul des indicateurs ni dans l'entraînement. Le module ML refuse tout jeu de données mélangeant
   les deux sources.
 
