@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -90,18 +91,66 @@ def parse_chart_json(data: dict) -> pd.DataFrame:
                          "Close": q.get("close"), "Volume": q.get("volume")}, index=idx)
 
 
-def download_chart_api(symbol: str, interval: str, period: str) -> pd.DataFrame:
-    """Repli sans yfinance : appel direct de l'API chart publique de Yahoo."""
+class RateLimited(RuntimeError):
+    """Yahoo a répondu 429 : on suspend TOUTES les requêtes Yahoo un moment."""
+
+
+_UA = ("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) "
+       "Chrome/131.0 Mobile Safari/537.36")
+_session: dict = {"client": None, "crumb": None}
+_session_lock = threading.Lock()
+
+
+def _yahoo_client():
+    """Client HTTP avec cookie de session Yahoo + « crumb » (exigés pour éviter les 429)."""
     import httpx
 
-    r = httpx.get(CHART_URL.format(symbol=symbol),
-                  params={"interval": interval, "range": period, "includePrePost": "false"},
-                  headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131 Mobile Safari/537.36"},
-                  timeout=15, follow_redirects=True)
-    if r.status_code == 429:
-        raise RuntimeError("rate-limit Yahoo (429)")
-    r.raise_for_status()
-    return parse_chart_json(r.json())
+    with _session_lock:
+        if _session["client"] is None:
+            c = httpx.Client(headers={"User-Agent": _UA, "Accept": "application/json,text/html,*/*",
+                                      "Accept-Language": "en-US,en;q=0.9"},
+                             timeout=15, follow_redirects=True)
+            for url in ("https://fc.yahoo.com", "https://finance.yahoo.com/"):
+                try:
+                    c.get(url)  # dépose le cookie de session (la réponse elle-même importe peu)
+                except httpx.HTTPError:
+                    pass
+            crumb = None
+            try:
+                r = c.get("https://query1.finance.yahoo.com/v1/test/getcrumb")
+                if r.status_code == 200 and r.text and "<" not in r.text and len(r.text) < 64:
+                    crumb = r.text.strip()
+            except httpx.HTTPError:
+                pass
+            _session["client"], _session["crumb"] = c, crumb
+        return _session["client"], _session["crumb"]
+
+
+def _reset_session() -> None:
+    with _session_lock:
+        if _session["client"] is not None:
+            _session["client"].close()
+        _session["client"] = _session["crumb"] = None
+
+
+def download_chart_api(symbol: str, interval: str, period: str) -> pd.DataFrame:
+    """Repli sans yfinance : appel direct de l'API chart de Yahoo (cookie + crumb, query1 puis query2)."""
+    client, crumb = _yahoo_client()
+    params = {"interval": interval, "range": period, "includePrePost": "false"}
+    if crumb:
+        params["crumb"] = crumb
+    last = None
+    for host in ("query1", "query2"):
+        r = client.get(f"https://{host}.finance.yahoo.com/v8/finance/chart/{symbol}", params=params)
+        if r.status_code == 429:
+            last = r
+            continue
+        if r.status_code in (401, 403):
+            _reset_session()  # cookie/crumb périmé : on en reprendra un neuf
+        r.raise_for_status()
+        return parse_chart_json(r.json())
+    _reset_session()
+    raise RateLimited(f"Yahoo refuse les requêtes (429) — {last.request.url.host if last else ''}")
 
 
 class YahooFeed:
@@ -109,6 +158,8 @@ class YahooFeed:
         self.db = db
         self.min_poll_s = max(15, min_poll_s)
         self._state: dict[tuple[str, int], FetchState] = {}
+        self.cooldown_until = 0.0  # pause globale après un 429
+        self._rate_hits = 0
         self._locks: dict[tuple[str, int], asyncio.Lock] = {}
 
     def _download(self, symbol: str, interval: str, period: str) -> pd.DataFrame:
@@ -131,6 +182,9 @@ class YahooFeed:
             now = time.time()
             if now - st.fetched_at < poll or now < st.next_allowed:
                 return st.df, st
+            if now < self.cooldown_until:
+                st.last_error = f"Yahoo en pause (rate-limit) encore {self.cooldown_until - now:.0f}s"
+                return st.df, st
             interval, period, rule = INTERVALS[timeframe_s]
             try:
                 raw = await asyncio.to_thread(self._download, symbol, interval, period)
@@ -142,16 +196,27 @@ class YahooFeed:
                 if rule:
                     df = resample(df, rule)
                 st.df, st.fetched_at, st.errors, st.last_error = df, now, 0, None
+                self._rate_hits = 0
+            except RateLimited as e:
+                self._rate_hits += 1
+                pause = min(1800, 60 * 2 ** min(self._rate_hits - 1, 5))
+                self.cooldown_until = now + pause
+                st.last_error = str(e)
+                log.warning("%s : toutes les requêtes Yahoo sont suspendues %ss", e, pause)
+                self._fallback_cache(st, symbol, interval, rule, now)
             except Exception as e:  # réseau, rate-limit (429), symbole inconnu…
                 st.errors += 1
                 st.last_error = str(e)[:200]
                 backoff = min(900, self.min_poll_s * 2 ** min(st.errors, 6))
                 st.next_allowed = now + backoff
                 log.warning("Yahoo %s %s : %s (nouvel essai dans %ss)", symbol, interval, e, backoff)
-                if st.df.empty and self.db is not None:  # repli sur le cache SQLite
-                    cached = self.db.cached_candles(symbol, interval, int(now) - 8 * 86400)
-                    st.df = resample(cached, rule) if rule else cached
+                self._fallback_cache(st, symbol, interval, rule, now)
             return st.df, st
+
+    def _fallback_cache(self, st: FetchState, symbol: str, interval: str, rule: str | None, now: float) -> None:
+        if st.df.empty and self.db is not None:  # repli sur le cache SQLite
+            cached = self.db.cached_candles(symbol, interval, int(now) - 8 * 86400)
+            st.df = resample(cached, rule) if rule else cached
 
     @staticmethod
     def data_age_s(df: pd.DataFrame, timeframe_s: int) -> float | None:

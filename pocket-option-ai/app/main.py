@@ -22,6 +22,7 @@ from .trading import REAL_CONFIRMATION_PHRASE
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)  # erreurs gérées par app.data.yahoo
+logging.getLogger("httpx").setLevel(logging.WARNING)  # pas une ligne par requête HTTP
 STATIC = Path(__file__).resolve().parent.parent / "static"
 
 app_state: TradingApp | None = None

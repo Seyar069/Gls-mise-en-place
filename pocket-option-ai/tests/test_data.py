@@ -110,3 +110,18 @@ def test_chart_api_parsing():
     assert list(df["time"]) == [1765188000] and df["close"].iloc[0] == 1.2  # bougie vide retirée
     with pytest.raises(RuntimeError):
         parse_chart_json({"chart": {"error": {"description": "No data found"}, "result": None}})
+
+
+async def test_yahoo_global_pause_on_429():
+    from app.data.yahoo import RateLimited, YahooFeed
+    feed = YahooFeed(None)
+    calls = []
+
+    def boom(sym, interval, period):
+        calls.append(sym)
+        raise RateLimited("429")
+
+    feed._download = boom
+    await feed.candles("EURUSD=X", 60)
+    _, st = await feed.candles("GBPUSD=X", 60)  # autre symbole : ne doit PAS interroger Yahoo
+    assert calls == ["EURUSD=X"] and feed.cooldown_until > time.time() + 50 and "pause" in st.last_error
