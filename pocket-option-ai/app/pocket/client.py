@@ -57,6 +57,7 @@ class PocketOptionClient:
         self.last_message_at: float = 0
         self.last_error: str | None = None
         self.time_offset: float = 0.0  # décalage horaire des timestamps Pocket Option (s)
+        self._tick_seen = asyncio.Event()
         self.subscriptions: set[str] = set()
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._task: asyncio.Task | None = None
@@ -182,8 +183,8 @@ class PocketOptionClient:
             self.last_error = None
             log.info("Authentifié sur Pocket Option (%s)", "démo" if self.is_demo else "RÉEL")
             await self._emit("status", self.status())
-            for asset in list(self.subscriptions):
-                await self._subscribe_now(asset)
+            # en tâche de fond : on ne bloque pas la lecture des messages (les ticks doivent arriver)
+            asyncio.create_task(self._subscribe_all(list(self.subscriptions)))
         elif event in ("NotAuthorized", "notAuthorized", "failauth"):
             self.last_error = "SSID refusé ou expiré : reconnectez-vous sur pocketoption.com et mettez à jour PO_SSID"
             self.authenticated = False
@@ -222,6 +223,11 @@ class PocketOptionClient:
         if shift:
             h["candles"] = [{**c, "time": c["time"] - shift} for c in h["candles"]]
             h["ticks"] = [(t - shift, px) for t, px in h["ticks"]]
+        times = [c["time"] for c in h["candles"]] + [t for t, _ in h["ticks"]]
+        if times:
+            log.info("Historique %s %ss : %d points, du %s au %s (décalage retiré %+.0fs)", asset, period,
+                     len(times), time.strftime("%d/%m %H:%M", time.localtime(min(times))),
+                     time.strftime("%d/%m %H:%M", time.localtime(max(times))), shift)
         if h["candles"]:
             self.store.set_history(asset, period, h["candles"])
         if h["ticks"]:
@@ -232,6 +238,7 @@ class PocketOptionClient:
     def _fix_tick_time(self, ts: float) -> float:
         """Les ticks sont temps réel : un écart de plus de 10 min avec l'horloge = fuseau horaire.
         Pocket Option décale ses timestamps selon le fuseau du profil ; on le retire (pas de 15 min)."""
+        self._tick_seen.set()
         drift = ts - time.time()
         if abs(drift) > 600:
             offset = round(drift / 900) * 900
@@ -243,13 +250,14 @@ class PocketOptionClient:
         return ts - self.time_offset
 
     def _history_shift(self, times: list[float]) -> float:
+        """Le serveur utilise la même horloge pour l'historique que pour les ticks."""
         if not times:
             return 0.0
+        if self.time_offset:
+            return self.time_offset
         drift = max(times) - time.time()
-        if drift > 600:  # historique « dans le futur » : forcément décalé
+        if drift > 600:  # historique « dans le futur » avant tout tick : forcément décalé
             return round(drift / 900) * 900
-        if self.time_offset and abs(drift - self.time_offset) < 3600:
-            return self.time_offset  # même décalage que celui mesuré sur les ticks
         return 0.0
 
     def _resolve_order(self, data: Any, error: Any) -> None:
@@ -277,17 +285,35 @@ class PocketOptionClient:
         if self.authenticated:
             await self._subscribe_now(asset)
 
-    async def _subscribe_now(self, asset: str) -> None:
+    async def _subscribe_all(self, assets: list[str]) -> None:
         try:
-            await self._send(p.encode_event("subfor", asset))
-            for per in sorted(self.store.periods(asset)):
-                await self._send(p.encode_event("changeSymbol", {"asset": asset, "period": per}))
-                await self.load_history(asset, per, count=300)
+            for a in assets:
+                await self._send(p.encode_event("subfor", a))
+            # attendre un premier tick pour mesurer le décalage horaire avant de demander l'historique
+            try:
+                await asyncio.wait_for(self._tick_seen.wait(), 8)
+            except asyncio.TimeoutError:
+                log.warning("Aucun tick reçu en 8 s : historique demandé sans correction horaire")
+            for a in assets:
+                await self._request_history(a)
         except ConnectionError:
             pass
 
+    async def _subscribe_now(self, asset: str) -> None:
+        try:
+            await self._send(p.encode_event("subfor", asset))
+            await self._request_history(asset)
+        except ConnectionError:
+            pass
+
+    async def _request_history(self, asset: str) -> None:
+        for per in sorted(self.store.periods(asset)):
+            await self._send(p.encode_event("changeSymbol", {"asset": asset, "period": per}))
+            await self.load_history(asset, per, count=300)
+
     async def load_history(self, asset: str, period: int, count: int = 300, end: int | None = None) -> None:
-        end = end or int(time.time())
+        # l'heure de fin est exprimée dans l'horloge (décalée) du serveur
+        end = end or int(time.time() + self.time_offset)
         index = end * 100 + random.randint(0, 99)
         self._history_index[index] = (asset, period)
         await self._send(p.encode_event("loadHistoryPeriod", {
