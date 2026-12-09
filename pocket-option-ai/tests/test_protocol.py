@@ -60,3 +60,15 @@ def test_env_with_new_browser_format(monkeypatch):
     monkeypatch.setenv("PO_UID", "")
     env = EnvSettings.load()
     assert env.ssid == "faketoken000" and env.uid == 12345678 and env.has_credentials
+
+
+def test_separate_real_key(monkeypatch):
+    from app.config import EnvSettings
+    monkeypatch.setenv("PO_SSID", '42["auth",{"sessionToken":"demotok","uid":"111","currentUrl":"cabinet/demo"}]')
+    monkeypatch.setenv("PO_SSID_REAL", '42["auth",{"sessionToken":"realtok","uid":"111","currentUrl":"cabinet"}]')
+    monkeypatch.setenv("PO_UID", "")
+    env = EnvSettings.load()
+    assert env.credentials(True)[0] == "demotok"
+    assert env.credentials(False)[0] == "realtok" and env.credentials(False)[2]["currentUrl"] == "cabinet"
+    monkeypatch.setenv("PO_SSID_REAL", "")
+    assert EnvSettings.load().credentials(False)[0] == "demotok"

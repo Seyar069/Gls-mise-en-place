@@ -70,6 +70,8 @@ class PocketOptionClient:
     # ------------------------------------------------------------------ cycle
     def start(self) -> None:
         log.info("Identifiants : %s", self.env.ssid_info)
+        log.info("Clé compte réel (PO_SSID_REAL) : %s",
+                 self.env.real_ssid_info or "absente, la clé principale sera utilisée")
         if not self.env.has_credentials:
             self.last_error = ("PO_SSID / PO_UID absents ou illisibles dans le .env : connexion Pocket Option "
                                f"désactivée ({self.env.ssid_info})")
@@ -145,7 +147,7 @@ class PocketOptionClient:
                     keepalive.cancel()
                     log.info("WebSocket fermé (%s, code %s)%s", self.region, ws.close_code,
                              "" if self.authenticated else " sans authentification")
-                    if not self.authenticated and self.env.auth_template:
+                    if not self.authenticated and self.env.credentials(self.is_demo)[2]:
                         self._auth_variant = 1 - getattr(self, "_auth_variant", 0)
 
     async def _keepalive(self) -> None:
@@ -180,10 +182,12 @@ class PocketOptionClient:
             # Deux formats possibles : celui copié du navigateur, puis l'ancien format
             # ("session" + isDemo + platform). On alterne tant qu'aucun n'est accepté.
             variant = getattr(self, "_auth_variant", 0)
-            tpl = self.env.auth_template if variant == 0 else None
-            log.info("Authentification envoyée (format %s)", "navigateur" if tpl else "classique")
+            ssid, uid, template = self.env.credentials(self.is_demo)
+            tpl = template if variant == 0 else None
+            which = "réelle" if (not self.is_demo and self.env.real_ssid) else "principale"
+            log.info("Authentification envoyée (clé %s, format %s)", which, "navigateur" if tpl else "classique")
             self._auth_sent_at = time.time()
-            await self._send(p.auth_message(self.env.ssid, self.env.uid, self.is_demo, tpl))
+            await self._send(p.auth_message(ssid, uid, self.is_demo, tpl))
         elif f.type == "event":
             await self._dispatch(f.event or "", f.data)
         elif f.type == "binary_event":

@@ -55,6 +55,11 @@ class EnvSettings:
     # Message d'authentification complet copié depuis le navigateur (champs gardés tels quels)
     auth_template: dict[str, Any] | None = None
     ssid_info: str = ""
+    # Clé distincte pour le compte réel (copiée sur QT Real) ; sinon la clé principale est utilisée
+    real_ssid: str = ""
+    real_uid: int = 0
+    real_auth_template: dict[str, Any] | None = None
+    real_ssid_info: str = ""
 
     @classmethod
     def load(cls) -> "EnvSettings":
@@ -83,7 +88,14 @@ class EnvSettings:
             timezone=os.getenv("APP_TIMEZONE", "Europe/Paris"),
             auth_template=parse_auth_payload(raw_ssid),
             ssid_info=describe_ssid(raw_ssid),
+            **_real_credentials(os.getenv("PO_SSID_REAL", "").strip()),
         )
+
+    def credentials(self, demo: bool) -> tuple[str, int, dict[str, Any] | None]:
+        """(session, uid, message navigateur) pour le compte demandé."""
+        if not demo and self.real_ssid:
+            return self.real_ssid, self.real_uid or self.uid, self.real_auth_template
+        return self.ssid, self.uid, self.auth_template
 
     def urls_for(self, demo: bool) -> list[str]:
         if self.ws_urls:
@@ -130,6 +142,14 @@ def parse_auth_payload(raw: str) -> dict[str, Any] | None:
     data["isDemo"] = int(m.group(1)) if m else 1
     data.setdefault("platform", 2)
     return data
+
+
+def _real_credentials(raw: str) -> dict[str, Any]:
+    if not raw:
+        return {}
+    session, uid, _ = parse_ssid(raw)
+    return {"real_ssid": session, "real_uid": uid or 0, "real_auth_template": parse_auth_payload(raw),
+            "real_ssid_info": describe_ssid(raw)}
 
 
 def describe_ssid(raw: str) -> str:
