@@ -54,6 +54,7 @@ class EnvSettings:
     timezone: str = "Europe/Paris"
     # Message d'authentification complet copié depuis le navigateur (champs gardés tels quels)
     auth_template: dict[str, Any] | None = None
+    ssid_info: str = ""
 
     @classmethod
     def load(cls) -> "EnvSettings":
@@ -81,6 +82,7 @@ class EnvSettings:
             db_path=os.getenv("APP_DB_PATH", "data/trading.db"),
             timezone=os.getenv("APP_TIMEZONE", "Europe/Paris"),
             auth_template=parse_auth_payload(raw_ssid),
+            ssid_info=describe_ssid(raw_ssid),
         )
 
     def urls_for(self, demo: bool) -> list[str]:
@@ -97,15 +99,51 @@ SESSION_KEYS = ("session", "sessionToken")
 
 
 def parse_auth_payload(raw: str) -> dict[str, Any] | None:
-    """Le dictionnaire du message 42["auth",{...}] tel que copié, ou None."""
-    m = re.match(r'^\s*42(\[.*\])\s*$', raw or "", re.S)
-    if not m:
+    """Le dictionnaire du message 42["auth",{...}] tel que copié, ou None.
+    Tolère un texte coupé ou entouré de caractères parasites (copie sur téléphone)."""
+    raw = (raw or "").strip().strip("'\"")
+    start = raw.find('42["auth"')
+    if start < 0:
         return None
-    try:
-        data = json.loads(m.group(1))[1]
-    except (ValueError, IndexError, TypeError):
+    body = raw[start + 2:]
+    end = body.rfind("]")
+    if end > 0:
+        try:
+            data = json.loads(body[:end + 1])[1]
+            if isinstance(data, dict):
+                return data
+        except (ValueError, IndexError, TypeError):
+            pass
+    # Repli : extraire les champs utiles un par un
+    data: dict[str, Any] = {}
+    for key in SESSION_KEYS:
+        m = re.search(r'"%s"\s*:\s*"([^"]+)"' % key, body)
+        if m:
+            data[key] = m.group(1)
+            break
+    if not data:
         return None
-    return data if isinstance(data, dict) else None
+    m = re.search(r'"uid"\s*:\s*"?(\d+)', body)
+    if m:
+        data["uid"] = int(m.group(1))
+    m = re.search(r'"isDemo"\s*:\s*(\d)', body)
+    data["isDemo"] = int(m.group(1)) if m else 1
+    data.setdefault("platform", 2)
+    return data
+
+
+def describe_ssid(raw: str) -> str:
+    """Diagnostic SANS afficher le secret : forme du PO_SSID lu."""
+    if not raw:
+        return "PO_SSID vide"
+    data = parse_auth_payload(raw)
+    if data is None:
+        kind = "texte brut (session seule)" if '"' not in raw else "message illisible"
+        return f"PO_SSID de {len(raw)} caractères, {kind}, sans uid"
+    key = next((k for k in SESSION_KEYS if data.get(k)), None)
+    tok = str(data.get(key, "")) if key else ""
+    return (f"PO_SSID de {len(raw)} caractères ; champs : {', '.join(sorted(data))} ; "
+            f"clé de session : {key or 'ABSENTE'} ({len(tok)} car.) ; uid : {'oui' if data.get('uid') else 'non'}")
 
 
 def parse_ssid(raw: str) -> tuple[str, int | None, bool | None]:

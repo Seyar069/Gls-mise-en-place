@@ -43,3 +43,12 @@ def test_session_token_format():
     body = json.loads(msg[2:])
     assert body[0] == "auth" and body[1]["sessionToken"] == "tok123" and body[1]["isDemo"] == 0
     assert body[1]["lang"] == "fr" and "session" not in body[1]
+
+
+def test_auth_payload_tolerates_truncated_copy():
+    from app.config import parse_auth_payload, describe_ssid
+    cut = '42["auth",{"sessionToken":"tok999","uid":"321","isDemo":1,"extra":{"a":'
+    d = parse_auth_payload(cut)
+    assert d["sessionToken"] == "tok999" and d["uid"] == 321
+    info = describe_ssid(cut)
+    assert "tok999" not in info and "sessionToken" in info

@@ -69,8 +69,10 @@ class PocketOptionClient:
 
     # ------------------------------------------------------------------ cycle
     def start(self) -> None:
+        log.info("Identifiants : %s", self.env.ssid_info)
         if not self.env.has_credentials:
-            self.last_error = "PO_SSID / PO_UID absents du .env : connexion Pocket Option désactivée"
+            self.last_error = ("PO_SSID / PO_UID absents ou illisibles dans le .env : connexion Pocket Option "
+                               f"désactivée ({self.env.ssid_info})")
             log.warning(self.last_error)
             return
         self._stop.clear()
