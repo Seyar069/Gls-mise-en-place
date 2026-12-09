@@ -126,6 +126,7 @@ class PocketOptionClient:
             async with session.ws_connect(url, heartbeat=None, max_msg_size=0, autoping=True) as ws:
                 self._ws = ws
                 self.region = _host(url)
+                self._auth_sent_at = 0.0
                 self.connected = True
                 log.info("WebSocket ouvert : %s", self.region)
                 keepalive = asyncio.create_task(self._keepalive())
@@ -140,11 +141,20 @@ class PocketOptionClient:
                             break
                 finally:
                     keepalive.cancel()
+                    log.info("WebSocket fermé (%s, code %s)%s", self.region, ws.close_code,
+                             "" if self.authenticated else " sans authentification")
+                    if not self.authenticated and self.env.auth_template:
+                        self._auth_variant = 1 - getattr(self, "_auth_variant", 0)
 
     async def _keepalive(self) -> None:
         while True:
             await asyncio.sleep(20)
             await self._send(p.encode_event("ps"))
+            if (not self.authenticated and self._ws and getattr(self, "_auth_sent_at", 0)
+                    and time.time() - self._auth_sent_at > 30):
+                log.warning("Pas de réponse à l'authentification après 30 s : nouvel essai")
+                await self._ws.close()
+                return
             if self.last_message_at and time.time() - self.last_message_at > 75 and self._ws:
                 log.warning("Aucune donnée depuis 75 s : reconnexion")
                 await self._ws.close()
@@ -165,7 +175,13 @@ class PocketOptionClient:
             await self._send("3")
         elif f.type == "connect":
             # namespace connecté -> authentification (SSID jamais loggé)
-            await self._send(p.auth_message(self.env.ssid, self.env.uid, self.is_demo, self.env.auth_template))
+            # Deux formats possibles : celui copié du navigateur, puis l'ancien format
+            # ("session" + isDemo + platform). On alterne tant qu'aucun n'est accepté.
+            variant = getattr(self, "_auth_variant", 0)
+            tpl = self.env.auth_template if variant == 0 else None
+            log.info("Authentification envoyée (format %s)", "navigateur" if tpl else "classique")
+            self._auth_sent_at = time.time()
+            await self._send(p.auth_message(self.env.ssid, self.env.uid, self.is_demo, tpl))
         elif f.type == "event":
             await self._dispatch(f.event or "", f.data)
         elif f.type == "binary_event":
