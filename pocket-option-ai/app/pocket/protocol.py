@@ -71,7 +71,14 @@ def encode_event(event: str, data: Any = None) -> str:
     return "42" + json.dumps(arr, separators=(",", ":"))
 
 
-def auth_message(session: str, uid: int, is_demo: bool) -> str:
+def auth_message(session: str, uid: int, is_demo: bool, template: dict | None = None) -> str:
+    if template:
+        # Renvoyer le message du navigateur à l'identique ; seul le compte (démo/réel) change.
+        msg = dict(template)
+        msg["isDemo"] = 1 if is_demo else 0
+        if uid and "uid" in msg:
+            msg["uid"] = uid
+        return encode_event("auth", msg)
     return encode_event("auth", {
         "session": session, "isDemo": 1 if is_demo else 0, "uid": uid, "platform": 2,
         "isFastHistory": True, "isOptimized": True,

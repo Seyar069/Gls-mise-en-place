@@ -163,7 +163,7 @@ class PocketOptionClient:
             await self._send("3")
         elif f.type == "connect":
             # namespace connecté -> authentification (SSID jamais loggé)
-            await self._send(p.auth_message(self.env.ssid, self.env.uid, self.is_demo))
+            await self._send(p.auth_message(self.env.ssid, self.env.uid, self.is_demo, self.env.auth_template))
         elif f.type == "event":
             await self._dispatch(f.event or "", f.data)
         elif f.type == "binary_event":

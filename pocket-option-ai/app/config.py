@@ -10,7 +10,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator
@@ -52,6 +52,8 @@ class EnvSettings:
     api_token: str = ""
     db_path: str = "data/trading.db"
     timezone: str = "Europe/Paris"
+    # Message d'authentification complet copié depuis le navigateur (champs gardés tels quels)
+    auth_template: dict[str, Any] | None = None
 
     @classmethod
     def load(cls) -> "EnvSettings":
@@ -78,6 +80,7 @@ class EnvSettings:
             api_token=os.getenv("APP_API_TOKEN", ""),
             db_path=os.getenv("APP_DB_PATH", "data/trading.db"),
             timezone=os.getenv("APP_TIMEZONE", "Europe/Paris"),
+            auth_template=parse_auth_payload(raw_ssid),
         )
 
     def urls_for(self, demo: bool) -> list[str]:
@@ -87,21 +90,33 @@ class EnvSettings:
 
     @property
     def has_credentials(self) -> bool:
-        return bool(self.ssid) and self.uid > 0
+        return bool(self.ssid) and (self.uid > 0 or self.auth_template is not None)
+
+
+SESSION_KEYS = ("session", "sessionToken")
+
+
+def parse_auth_payload(raw: str) -> dict[str, Any] | None:
+    """Le dictionnaire du message 42["auth",{...}] tel que copié, ou None."""
+    m = re.match(r'^\s*42(\[.*\])\s*$', raw or "", re.S)
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(1))[1]
+    except (ValueError, IndexError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def parse_ssid(raw: str) -> tuple[str, int | None, bool | None]:
-    """Accepte soit la session seule, soit le message complet 42["auth",{...}]."""
+    """Accepte soit la session seule, soit le message complet 42["auth",{...}]
+    (clé "session" ou, dans les versions récentes, "sessionToken")."""
     if not raw:
         return "", None, None
-    m = re.match(r'^\s*42(\[.*\])\s*$', raw, re.S)
-    if m:
-        try:
-            payload = json.loads(m.group(1))
-            data = payload[1]
-            return str(data.get("session", "")), data.get("uid"), bool(data.get("isDemo", 1))
-        except (ValueError, IndexError, AttributeError):
-            pass
+    data = parse_auth_payload(raw)
+    if data is not None:
+        session = next((str(data[k]) for k in SESSION_KEYS if data.get(k)), "")
+        return session, data.get("uid"), bool(data.get("isDemo", 1))
     return raw, None, None
 
 

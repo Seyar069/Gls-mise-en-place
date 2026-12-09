@@ -1,3 +1,4 @@
+import json
 from app.config import parse_ssid
 from app.pocket import protocol as p
 
@@ -31,3 +32,14 @@ def test_payloads():
                          "candles": [[60, 1.0, 1.1, 1.2, 0.9]]})
     assert h["ticks"] == [(1.0, 1.1), (2.0, 1.2)]
     assert h["candles"][0] == {"time": 60.0, "open": 1.0, "close": 1.1, "high": 1.2, "low": 0.9, "volume": 0.0}
+
+
+def test_session_token_format():
+    full = '42["auth",{"sessionToken":"tok123","uid":55,"lang":"fr","currentUrl":"cabinet","isChart":1}]'
+    assert parse_ssid(full) == ("tok123", 55, True)
+    from app.config import parse_auth_payload
+    tpl = parse_auth_payload(full)
+    msg = p.auth_message("tok123", 55, False, tpl)
+    body = json.loads(msg[2:])
+    assert body[0] == "auth" and body[1]["sessionToken"] == "tok123" and body[1]["isDemo"] == 0
+    assert body[1]["lang"] == "fr" and "session" not in body[1]
