@@ -14,6 +14,7 @@ Fonctions :
 from __future__ import annotations
 
 import asyncio
+import os
 import logging
 import random
 import time
@@ -127,7 +128,7 @@ class PocketOptionClient:
 
     async def _session(self, url: str) -> None:
         timeout = aiohttp.ClientTimeout(total=None, connect=15, sock_read=90)
-        async with aiohttp.ClientSession(timeout=timeout, headers=self.HEADERS) as session:
+        async with aiohttp.ClientSession(timeout=timeout, headers=self._headers()) as session:
             async with session.ws_connect(url, heartbeat=None, max_msg_size=0, autoping=True) as ws:
                 self._ws = ws
                 self.region = _host(url)
@@ -150,6 +151,19 @@ class PocketOptionClient:
                              "" if self.authenticated else " sans authentification")
                     if not self.authenticated and self.env.credentials(self.is_demo)[2]:
                         self._auth_variant = 1 - getattr(self, "_auth_variant", 0)
+
+    MOBILE_UA = ("Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) "
+                 "Chrome/131.0.0.0 Mobile Safari/537.36")
+
+    def _headers(self) -> dict[str, str]:
+        """Format navigateur (clé "sessionToken") : se présenter comme le site mobile d'où vient la clé."""
+        h = dict(self.HEADERS)
+        if getattr(self, "_auth_variant", 0) == 0 and self.env.credentials(self.is_demo)[2]:
+            h["Origin"] = os.getenv("PO_ORIGIN") or "https://m.pocketoption.com"
+            h["User-Agent"] = os.getenv("PO_USER_AGENT") or self.MOBILE_UA
+        elif os.getenv("PO_USER_AGENT"):
+            h["User-Agent"] = os.environ["PO_USER_AGENT"]
+        return h
 
     async def _keepalive(self) -> None:
         while True:
