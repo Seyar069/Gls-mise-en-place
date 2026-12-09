@@ -179,6 +179,11 @@ class PocketOptionClient:
         await self._dispatch(event, p.parse_binary(payload))
 
     async def _dispatch(self, event: str, data: Any) -> None:
+        if not self.authenticated and event != "successauth":
+            # diagnostic : noms des événements reçus avant l'authentification (jamais leur contenu)
+            self._preauth_seen = getattr(self, "_preauth_seen", 0) + 1
+            if self._preauth_seen <= 15:
+                log.info("Événement reçu avant authentification : %s", event or "?")
         if event == "successauth":
             self.authenticated = True
             self.last_error = None
