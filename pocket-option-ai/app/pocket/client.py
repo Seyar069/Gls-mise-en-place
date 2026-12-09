@@ -93,6 +93,7 @@ class PocketOptionClient:
             return
         self.is_demo = demo
         self.authenticated = False
+        self.balance = None   # le solde de l'autre compte ne doit pas rester affiché
         log.info("Changement de compte : %s", "démo" if demo else "RÉEL")
         self._reconnect.set()
         if self._ws is not None:
