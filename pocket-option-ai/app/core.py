@@ -125,6 +125,9 @@ class TradingApp:
         self.db.set_setting("settings", new.model_dump())
         if (new.trading.watchlist, new.trading.expiries) != old_watch:
             asyncio.get_event_loop().create_task(self._subscribe_watchlist())
+        # Changer de compte tout de suite (pas au premier trade) : démo ↔ réel = autres serveurs
+        if new.trading.mode in ("demo", "real") and hasattr(self.client, "set_demo"):
+            asyncio.get_event_loop().create_task(self.client.set_demo(new.trading.mode == "demo"))
 
     # ---------------------------------------------------------------- PO events
     async def _on_po_event(self, name: str, data: Any) -> None:

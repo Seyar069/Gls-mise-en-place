@@ -90,6 +90,8 @@ class PocketOptionClient:
         if demo == self.is_demo:
             return
         self.is_demo = demo
+        self.authenticated = False
+        log.info("Changement de compte : %s", "démo" if demo else "RÉEL")
         self._reconnect.set()
         if self._ws is not None:
             await self._ws.close()
@@ -332,8 +334,16 @@ class PocketOptionClient:
             "asset": asset, "index": index, "time": end, "offset": period * count, "period": period,
         }))
 
+    async def wait_authenticated(self, timeout: float = 25) -> bool:
+        end = time.time() + timeout
+        while not self.authenticated and time.time() < end:
+            await asyncio.sleep(0.5)
+        return self.authenticated
+
     async def open_order(self, asset: str, direction: str, amount: float, expiry_s: int,
                          timeout: float = 10) -> OrderResult:
+        if not self.authenticated:
+            await self.wait_authenticated()
         if not self.authenticated:
             raise ConnectionError("Non authentifié sur Pocket Option")
         req_id = random.randint(10**8, 10**9)
