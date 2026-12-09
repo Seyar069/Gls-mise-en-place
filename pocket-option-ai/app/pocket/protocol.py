@@ -75,7 +75,8 @@ def auth_message(session: str, uid: int, is_demo: bool, template: dict | None = 
     if template:
         # Renvoyer le message du navigateur à l'identique ; seul le compte (démo/réel) change.
         msg = dict(template)
-        msg["isDemo"] = 1 if is_demo else 0
+        if "isDemo" in msg:   # format récent : pas d'isDemo, le compte dépend du serveur (démo / réel)
+            msg["isDemo"] = 1 if is_demo else 0
         if uid and "uid" in msg:
             msg["uid"] = uid
         return encode_event("auth", msg)

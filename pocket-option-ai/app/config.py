@@ -154,7 +154,9 @@ def parse_ssid(raw: str) -> tuple[str, int | None, bool | None]:
     data = parse_auth_payload(raw)
     if data is not None:
         session = next((str(data[k]) for k in SESSION_KEYS if data.get(k)), "")
-        return session, data.get("uid"), bool(data.get("isDemo", 1))
+        uid = data.get("uid")
+        uid = int(uid) if str(uid or "").strip().isdigit() else None   # l'uid arrive parfois en texte
+        return session, uid, bool(data.get("isDemo", 1))
     return raw, None, None
 
 

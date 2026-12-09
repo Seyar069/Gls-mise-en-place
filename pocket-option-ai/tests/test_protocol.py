@@ -41,7 +41,7 @@ def test_session_token_format():
     tpl = parse_auth_payload(full)
     msg = p.auth_message("tok123", 55, False, tpl)
     body = json.loads(msg[2:])
-    assert body[0] == "auth" and body[1]["sessionToken"] == "tok123" and body[1]["isDemo"] == 0
+    assert body[0] == "auth" and body[1]["sessionToken"] == "tok123" and "isDemo" not in body[1]
     assert body[1]["lang"] == "fr" and "session" not in body[1]
 
 
@@ -52,3 +52,11 @@ def test_auth_payload_tolerates_truncated_copy():
     assert d["sessionToken"] == "tok999" and d["uid"] == 321
     info = describe_ssid(cut)
     assert "tok999" not in info and "sessionToken" in info
+
+
+def test_env_with_new_browser_format(monkeypatch):
+    from app.config import EnvSettings
+    monkeypatch.setenv("PO_SSID", '42["auth",{"sessionToken":"faketoken000","uid":"12345678","lang":"fr","currentUrl":"cabinet","isChart":1}]')
+    monkeypatch.setenv("PO_UID", "")
+    env = EnvSettings.load()
+    assert env.ssid == "faketoken000" and env.uid == 12345678 and env.has_credentials
