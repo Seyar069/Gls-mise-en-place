@@ -55,13 +55,17 @@ class Hub:
             self.clients.discard(ws)
 
 
+VALIDATION_BARS = 6000      # ~4 jours de bougies 1 min pour la validation par backtest
+HISTORY_PAGE = 150          # Pocket Option renvoie ~150 bougies par requête
+
+
 class TradingApp:
     def __init__(self, env: EnvSettings | None = None, db: Database | None = None):
         self.env = env or EnvSettings.load()
         self.db = db or Database(self.env.db_path)
         stored = self.db.get_setting("settings")
         self.settings = Settings.model_validate(stored) if stored else Settings()
-        self.store = CandleStore()
+        self.store = CandleStore(max_candles=VALIDATION_BARS)
         self.yahoo = YahooFeed(self.db)
         self.router = DataRouter(self.store, self.yahoo)
         self.hub = Hub()
@@ -77,6 +81,7 @@ class TradingApp:
         self.latest: dict[str, dict[str, Any]] = {}
         self._emitted: dict[str, int] = {}
         self._validation: dict[str, dict[str, Any]] = {}
+        self._history_requested: dict[tuple[str, int], float] = {}
         self._payout_alerted: dict[str, bool] = {}
         self._tasks: list[asyncio.Task] = []
         self.started_at = time.time()
@@ -217,6 +222,12 @@ class TradingApp:
 
     VALIDATION_TTL_S = 900
 
+    async def _load_long_history(self, asset: str, tf: int) -> None:
+        try:
+            await self.client.load_history_pages(asset, tf, pages=VALIDATION_BARS // HISTORY_PAGE)
+        except Exception as e:
+            log.warning("Historique %s %ss : chargement complémentaire impossible (%s)", asset, tf, e)
+
     async def validate(self, asset: str, expiry: int, payout: float | None) -> str | None:
         """Raison de refuser un trade automatique, ou None s'il est validé.
 
@@ -248,12 +259,16 @@ class TradingApp:
         if not v or time.time() - v["ts"] > self.VALIDATION_TTL_S:
             tf, htf = self.settings.trading.timeframes[str(expiry)]
             prof = self.settings.profile_for(kind_of(asset))
-            snap = await self.snapshot(asset, expiry, lookback=2000)
-            if len(snap.df) < 600 and snap.source == "pocket_option" and hasattr(self.client, "load_history_pages"):
-                try:  # plus d'historique (page par page) pour la prochaine validation
-                    await self.client.load_history_pages(asset, tf, pages=12)
-                except Exception as e:
-                    log.warning("Historique %s %ss : chargement complémentaire impossible (%s)", asset, tf, e)
+            snap = await self.snapshot(asset, expiry, lookback=VALIDATION_BARS)
+            hk = (asset, tf)
+            if (len(snap.df) < VALIDATION_BARS * 0.9 and snap.source == "pocket_option"
+                    and hasattr(self.client, "load_history_pages")
+                    and time.time() - self._history_requested.get(hk, 0) > 1800):
+                self._history_requested[hk] = time.time()
+                # historique long (~4 jours en 1 min), page par page, en arrière-plan (~12 s),
+                # une fois par demi-heure au plus ; la validation est refaite 2 min plus tard
+                self._tasks = [t for t in self._tasks if not t.done()]
+                self._tasks.append(asyncio.create_task(self._load_long_history(asset, tf)))
             try:
                 bt = await asyncio.to_thread(run_backtest, snap.df, prof, tf, expiry, pay,
                                              htf if prof.mtf_confirm else None)
