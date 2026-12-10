@@ -156,3 +156,27 @@ async def test_unconfirmed_real_order_is_recorded_and_suspends_real():
     with pytest.raises(PermissionError):
         await ex.open(mode="real", signal=sig, signal_id=None, amount=1, price_fallback=1.0)
     assert Client.sent == 1
+
+
+@pytest.mark.parametrize("exc, kept", [("cancel", 1), ("refused", 0)])
+async def test_order_recorded_before_send(exc, kept):
+    """Arrêt de l'application pendant l'envoi : le trade reste inscrit ; ordre refusé : rien n'est inscrit."""
+    import asyncio as aio
+
+    class Env:
+        allow_real = True
+
+    class Client:
+        async def set_demo(self, demo): pass
+        async def open_order(self, *a, **k):
+            assert len(db.trades()) == 1  # déjà inscrit au moment de l'envoi
+            raise aio.CancelledError() if exc == "cancel" else RuntimeError("failopenOrder")
+
+    db = Database(":memory:")
+    ex = Executor(db, Client(), CandleStore(), Env())
+    ex.confirm_real(REAL_CONFIRMATION_PHRASE)
+    sig = {"asset": "EURUSD", "kind": "real", "source": "pocket_option", "direction": "PUT",
+           "expiry_min": 5, "confidence": 80, "payout": 86}
+    with pytest.raises((aio.CancelledError, RuntimeError)):
+        await ex.open(mode="real", signal=sig, signal_id=None, amount=1, price_fallback=1.0)
+    assert len(db.trades()) == kept

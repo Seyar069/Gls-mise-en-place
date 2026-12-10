@@ -67,25 +67,34 @@ class Executor:
                 raise RuntimeError("Un ordre est déjà en cours d'envoi : attendez sa confirmation")
             async with self._order_lock:
                 await self.client.set_demo(mode == "demo")
+                # Le trade est inscrit AVANT l'envoi : si l'application est arrêtée (CTRL+C) ou si la
+                # confirmation se perd, l'ordre éventuellement exécuté reste dans le journal et les limites.
+                trade["broker_id"] = None
+                trade["entry_price"] = trade["entry_price"] or price_fallback or 0.0
+                trade["id"] = self.db.insert_trade(trade)
                 try:
                     res = await self.client.open_order(signal["asset"], signal["direction"], amount, expiry_s)
-                except asyncio.TimeoutError:
-                    # L'ordre a pu être exécuté sans que la confirmation arrive : on l'inscrit quand même
-                    # (il compte dans les limites) et on coupe le réel jusqu'à vérification manuelle.
-                    trade["broker_id"] = None
-                    trade["entry_price"] = trade["entry_price"] or price_fallback or 0.0
-                    trade["id"] = self.db.insert_trade(trade)
+                except (asyncio.TimeoutError, asyncio.CancelledError) as e:
                     if mode == "real":
                         self.real_confirmed = False
                     log.error("Ordre %s %s %s envoyé SANS confirmation de Pocket Option (trade #%s inscrit). "
                               "Vérifiez l'onglet Transactions de Pocket Option.%s", mode, signal["asset"],
                               signal["direction"], trade["id"],
                               " Trading réel suspendu : reconfirmez-le après vérification." if mode == "real" else "")
+                    if isinstance(e, asyncio.CancelledError):
+                        raise
                     raise RuntimeError("Ordre envoyé sans confirmation de Pocket Option : vérifiez vos Transactions"
                                        + (" (trading réel suspendu)" if mode == "real" else ""))
+                except Exception:
+                    self.db.delete_trade(trade["id"])  # refusé par Pocket Option ou non envoyé : aucun trade
+                    raise
                 trade["broker_id"] = res.broker_id
                 if res.open_price:
                     trade["entry_price"] = res.open_price
+                self.db.update_trade(trade["id"], broker_id=trade["broker_id"], entry_price=trade["entry_price"])
+                log.info("Trade %s ouvert : %s %s %s x%s", mode, trade["asset"], trade["direction"],
+                         trade["expiry_min"], amount)
+                return trade
         if trade["entry_price"] is None:
             raise RuntimeError("Prix d'entrée indisponible")
         trade["id"] = self.db.insert_trade(trade)

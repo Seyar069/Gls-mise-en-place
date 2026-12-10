@@ -133,6 +133,9 @@ class Database:
         sets = ",".join(f"{k}=:{k}" for k in fields)
         self.execute(f"UPDATE trades SET {sets} WHERE id=:id", {**fields, "id": trade_id})
 
+    def delete_trade(self, trade_id: int) -> None:
+        self.execute("DELETE FROM trades WHERE id=?", (trade_id,))
+
     def get_trade(self, trade_id: int) -> dict[str, Any] | None:
         rows = self.query("SELECT * FROM trades WHERE id=?", (trade_id,))
         return rows[0] if rows else None
