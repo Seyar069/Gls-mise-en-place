@@ -18,7 +18,7 @@ from .data.market_hours import is_market_open
 from .data.router import DataRouter, MarketSnapshot, is_otc, kind_of
 from .data.yahoo import YahooFeed
 from .db import Database
-from .notify import Notifier, format_result, format_signal
+from .notify import Notifier, format_result, format_signal, format_trade_opened
 from .pocket.client import PocketOptionClient
 from .pocket.simulator import SimulatedPocketOption
 from .risk import RiskManager, performance
@@ -303,7 +303,7 @@ class TradingApp:
         record["id"] = self.db.insert_signal(record)
         await self.hub.broadcast({"type": "signal", "data": record})
         ncfg = self.settings.notifications
-        if sig["confidence"] >= ncfg.min_confidence:  # mode silencieux sous le seuil
+        if ncfg.signal_alerts and sig["confidence"] >= ncfg.min_confidence:  # mode silencieux sous le seuil
             title, body = format_signal(record)
             await self.notifier.send(title, body, ncfg, "signal", record)
         log.info("Signal %s %s %s min · confiance %.1f · payout %s%%", record["asset"], record["direction"],
@@ -346,6 +346,10 @@ class TradingApp:
             log.warning("Ouverture du trade refusée : %s", e)
             return {"ok": False, "reasons": [str(e)]}
         await self.hub.broadcast({"type": "trade_opened", "data": trade})
+        ncfg = self.settings.notifications
+        if ncfg.trade_alerts and mode != "paper":
+            title, body = format_trade_opened(trade)
+            await self.notifier.send(title, body, ncfg, "trade", trade)
         return {"ok": True, "trade": trade}
 
     async def _enter_safe_mode(self, st: dict[str, Any]) -> None:

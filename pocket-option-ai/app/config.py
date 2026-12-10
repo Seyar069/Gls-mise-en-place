@@ -250,6 +250,8 @@ class NotificationSettings(BaseModel):
     sms: bool = False
     min_confidence: float = Field(70, ge=0, le=100, description="Mode silencieux en dessous")
     result_alerts: bool = True
+    trade_alerts: bool = True    # trade ouvert (démo / réel)
+    signal_alerts: bool = True   # chaque signal, même refusé ensuite
     payout_alerts: bool = False
     payout_alert_threshold: float = Field(90, ge=50, le=100)
 

@@ -367,6 +367,8 @@ function renderSettings() {
       <span><input type="checkbox" data-path="notifications.${k}" ${n[k] ? "checked" : ""}> <button class="ghost" data-test="${k}">Tester</button></span></div>`;
   $("#notif-form").innerHTML = ch("browser", "Navigateur") + ch("telegram", "Telegram") + ch("email", "E-mail") + ch("discord", "Discord") + ch("sms", "SMS (Twilio)") +
     range("notifications.min_confidence", "Mode silencieux sous (confiance)", 0, 95, 1, n.min_confidence) +
+    check("notifications.trade_alerts", "Alerte à chaque trade ouvert (démo / réel)", n.trade_alerts) +
+    check("notifications.signal_alerts", "Alerte à chaque signal (même refusé ensuite)", n.signal_alerts) +
     check("notifications.result_alerts", "Alertes de résultat (gain / perte)", n.result_alerts) +
     check("notifications.payout_alerts", "Alertes de payout", n.payout_alerts) +
     range("notifications.payout_alert_threshold", "Seuil d'alerte payout (%)", 60, 100, 1, n.payout_alert_threshold);

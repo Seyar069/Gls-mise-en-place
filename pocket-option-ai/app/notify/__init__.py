@@ -56,6 +56,15 @@ def format_result(t: dict[str, Any]) -> tuple[str, str]:
     return title, body
 
 
+def format_trade_opened(t: dict[str, Any]) -> tuple[str, str]:
+    arrow = "▲" if t["direction"] == "CALL" else "▼"
+    title = f"🟢 Trade {t['mode']} ouvert : {t['asset']} {t['direction']} {arrow}"
+    body = (f"Actif : {t['asset']} ({KIND_LABEL.get(t['kind'], t['kind'])})\nDirection : {t['direction']}\n"
+            f"Expiration : {t['expiry_min']} min\nMise : {t['amount']}\nPayout : {t.get('payout') or '?'}%\n"
+            f"Confiance : {t.get('confidence') or '?'}\nEntrée : {_px(t.get('entry_price'))}")
+    return title, body
+
+
 class Notifier:
     def __init__(self, browser_broadcast: Callable[[dict[str, Any]], Awaitable[None]], db=None):
         self.browser_broadcast = browser_broadcast

@@ -48,3 +48,12 @@ async def test_validation_blocks_losing_live_trades(monkeypatch):
                              "entry_price": 1, "exit_price": 1, "result": "win" if i < 3 else "loss",
                              "pnl": 0.86 if i < 3 else -1})
     assert "derniers trades real" in await app.validate("EURUSD_otc", 3, 86)
+
+
+def test_trade_opened_message():
+    from app.notify import format_trade_opened
+    title, body = format_trade_opened({"mode": "real", "asset": "EURCHF_otc", "kind": "otc", "direction": "PUT",
+                                       "expiry_min": 5, "amount": 1.0, "payout": 92, "confidence": 74.2,
+                                       "entry_price": 0.93512})
+    assert "Trade real ouvert : EURCHF_otc PUT" in title
+    assert "Expiration : 5 min" in body and "Mise : 1.0" in body
