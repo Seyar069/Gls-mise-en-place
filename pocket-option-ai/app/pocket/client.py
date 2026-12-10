@@ -65,6 +65,8 @@ class PocketOptionClient:
         self._pending_binary: list[str] = []
         self._order_waiters: dict[int, asyncio.Future] = {}
         self._history_index: dict[int, tuple[str, int]] = {}
+        self._history_waiters: dict[int, asyncio.Future] = {}
+        self._history_lock = asyncio.Lock()
         self._send_lock = asyncio.Lock()
         self._reconnect = asyncio.Event()
 
@@ -263,6 +265,9 @@ class PocketOptionClient:
         asset, period = h["asset"], h["period"]
         if h["index"] is not None and h["index"] in self._history_index:
             asset, period = self._history_index.pop(h["index"])
+            fut = self._history_waiters.pop(h["index"], None)
+            if fut and not fut.done():
+                fut.set_result(len(h["candles"]) + len(h["ticks"]))
         if not asset or not period:
             return
         period = int(period)
@@ -357,12 +362,37 @@ class PocketOptionClient:
             "asset": asset, "index": index, "time": end, "offset": period * count, "period": period,
         }))
 
-    async def load_history_pages(self, asset: str, period: int, pages: int = 10, per_page: int = 150) -> None:
-        """Historique long : Pocket Option renvoie ~150 bougies par requête, on remonte page par page."""
-        now = int(time.time())
-        for k in range(pages):
-            await self.load_history(asset, period, count=per_page, end=now - k * per_page * period)
-            await asyncio.sleep(0.3)
+    async def load_history_pages(self, asset: str, period: int, pages: int = 10, per_page: int = 150,
+                                 timeout: float = 8.0) -> int:
+        """Historique long : Pocket Option renvoie ~150 bougies par requête. On remonte page par page,
+        une paire à la fois, en attendant chaque réponse (des requêtes en rafale sont ignorées)."""
+        received = 0
+        async with self._history_lock:
+            end = int(time.time())
+            for _ in range(pages):
+                n = 0
+                for _attempt in range(2):
+                    index = end * 100 + random.randint(0, 99)
+                    fut: asyncio.Future = asyncio.get_running_loop().create_future()
+                    self._history_waiters[index] = fut
+                    self._history_index[index] = (asset, period)
+                    await self._send(p.encode_event("loadHistoryPeriod", {
+                        "asset": asset, "index": index, "time": end, "offset": period * per_page,
+                        "period": period,
+                    }))
+                    try:
+                        n = await asyncio.wait_for(fut, timeout)
+                        break
+                    except asyncio.TimeoutError:
+                        self._history_waiters.pop(index, None)
+                        self._history_index.pop(index, None)
+                if not n:
+                    break  # plus de réponse ou plus de données : on s'arrête là
+                received += n
+                end -= per_page * period
+                await asyncio.sleep(0.2)
+        log.info("Historique long %s %ss : %d points reçus", asset, period, received)
+        return received
 
     async def wait_authenticated(self, timeout: float = 25) -> bool:
         end = time.time() + timeout

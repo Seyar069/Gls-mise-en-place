@@ -117,21 +117,33 @@ def test_timezone_offset_corrected():
 
 
 async def test_history_pages_go_back_in_time(monkeypatch):
+    """Pages envoyées une par une, chacune après la réponse à la précédente ; la page sans réponse est
+    redemandée une fois ; les bougies reçues remplissent le store."""
     import app.pocket.client as cm
-    c = PocketOptionClient(EnvSettings(), CandleStore())
+    store = CandleStore(max_candles=6000)
+    c = PocketOptionClient(EnvSettings(), store)
     sent = []
+    dropped = {"done": False}
 
     async def send(msg):
-        sent.append(msg)
+        payload = json.loads(msg[2:])[1]
+        sent.append(payload)
+        if len(sent) == 2 and not dropped["done"]:  # Pocket Option ignore une requête
+            dropped["done"] = True
+            return
+        end = payload["time"] // 60 * 60
+        candles = [{"time": end - i * 60, "open": 1, "high": 1, "low": 1, "close": 1} for i in range(150)]
+        asyncio.get_running_loop().call_soon(c._on_history, {"index": payload["index"], "candles": candles})
 
-    async def no_sleep(_):
-        pass
+    real_sleep = asyncio.sleep
+
+    async def fast_sleep(_):
+        await real_sleep(0)
 
     c._send = send
-    monkeypatch.setattr(cm.asyncio, "sleep", no_sleep)
-    await c.load_history_pages("EURUSD", 60, pages=3)
-    payloads = [json.loads(m[2:])[1] for m in sent]
-    assert [p["offset"] for p in payloads] == [9000] * 3
-    ends = [p["time"] for p in payloads]
-    assert ends[0] - ends[1] == 9000 and ends[1] - ends[2] == 9000
-    assert len(c._history_index) == 3
+    monkeypatch.setattr(cm.asyncio, "sleep", fast_sleep)
+    got = await c.load_history_pages("EURUSD", 60, pages=3, timeout=0.2)
+    assert got == 450 and len(sent) == 4          # 3 pages + 1 nouvel essai
+    ends = [p["time"] for p in sent]
+    assert ends[0] - ends[2] == 9000 and ends[2] - ends[3] == 9000 and ends[1] == ends[2]
+    assert len(store.candles("EURUSD", 60)) == 450
