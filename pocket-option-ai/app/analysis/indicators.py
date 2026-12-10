@@ -68,6 +68,48 @@ def adx(df: pd.DataFrame, period: int = 14) -> pd.Series:
     return dx.ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
 
 
+def stochastic(df: pd.DataFrame, period: int = 14, smooth: int = 3) -> pd.DataFrame:
+    """Oscillateur stochastique : %K (lissé) et %D."""
+    lo = df["low"].rolling(period).min()
+    hi = df["high"].rolling(period).max()
+    raw = 100 * (df["close"] - lo) / (hi - lo).replace(0, np.nan)
+    k = raw.rolling(smooth).mean()
+    return pd.DataFrame({"k": k, "d": k.rolling(smooth).mean()})
+
+
+def cci(df: pd.DataFrame, period: int = 20) -> pd.Series:
+    """Commodity Channel Index."""
+    tp = (df["high"] + df["low"] + df["close"]) / 3
+    ma = tp.rolling(period).mean()
+    mad = tp.rolling(period).apply(lambda x: np.abs(x - x.mean()).mean(), raw=True)
+    return (tp - ma) / (0.015 * mad.replace(0, np.nan))
+
+
+def supertrend(df: pd.DataFrame, period: int = 10, mult: float = 3.0) -> pd.Series:
+    """Direction SuperTrend : +1 haussier, -1 baissier (NaN au début)."""
+    a = atr(df, period).to_numpy()
+    hl2 = ((df["high"] + df["low"]) / 2).to_numpy()
+    close = df["close"].to_numpy(dtype=float)
+    n = len(close)
+    up, dn = hl2 - mult * a, hl2 + mult * a
+    direction = np.full(n, np.nan)
+    fu, fd, d = np.nan, np.nan, 1.0
+    for i in range(n):
+        if np.isnan(a[i]):
+            continue
+        if np.isnan(fu):
+            fu, fd = up[i], dn[i]
+        else:
+            fu = max(up[i], fu) if close[i - 1] > fu else up[i]
+            fd = min(dn[i], fd) if close[i - 1] < fd else dn[i]
+        if close[i] > fd:
+            d = 1.0
+        elif close[i] < fu:
+            d = -1.0
+        direction[i] = d
+    return pd.Series(direction, index=df.index)
+
+
 def relative_volume(volume: pd.Series, period: int = 20) -> pd.Series:
     avg = volume.rolling(period).mean().shift(1)
     return volume / avg.replace(0, np.nan)

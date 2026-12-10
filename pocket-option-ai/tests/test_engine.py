@@ -53,3 +53,24 @@ def test_mtf_blocks_opposite(candles):
     higher_down = candles(n=100, drift=-0.003, vol=0.0004, tf=300)
     s = evaluate(base, prof, higher=higher_down)
     assert s.direction == "NO TRADE" and any("opposée" in r for r in s.reasons)
+
+
+def test_new_indicators_vote(candles):
+    from app.analysis.engine import compute_frame
+    from app.config import AnalysisProfile
+    up = candles(n=300, drift=0.0008, seed=4)
+    fr = compute_frame(up, AnalysisProfile())
+    last = fr.iloc[-1]
+    assert last["supertrend"] == 1 and last["v_supertrend"] > 0     # tendance haussière suivie
+    assert last["stoch_k"] > 50 and last["v_stoch"] < 0              # suracheté -> retour à la moyenne
+    assert last["cci"] > 0 and last["v_cci"] < 0
+    for col in ("v_stoch", "v_cci", "v_supertrend"):
+        assert fr[col].between(-1, 1).all()
+
+
+def test_old_saved_weights_get_new_indicators():
+    from app.config import AnalysisProfile
+    p = AnalysisProfile(weights={"rsi": 20, "macd": 20, "ema": 20, "bollinger": 15, "atr": 10, "rvol": 15, "ml": 0})
+    assert p.weights["stoch"] == 10 and p.weights["cci"] == 10 and p.weights["supertrend"] == 15
+    p2 = AnalysisProfile(weights={"rsi": 20, "supertrend": 0})
+    assert p2.weights["supertrend"] == 0  # choix explicite conservé

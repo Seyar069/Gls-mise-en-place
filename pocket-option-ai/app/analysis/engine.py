@@ -22,9 +22,12 @@ MIN_BARS = 40
 
 # Multiplicateurs de poids selon le régime de marché
 REGIME_MULTIPLIERS = {
-    "trend": {"ema": 1.5, "macd": 1.3, "atr": 1.2, "rvol": 1.0, "rsi": 0.6, "bollinger": 0.5, "ml": 1.0},
-    "range": {"ema": 0.6, "macd": 0.8, "atr": 0.8, "rvol": 1.0, "rsi": 1.3, "bollinger": 1.5, "ml": 1.0},
+    "trend": {"ema": 1.5, "macd": 1.3, "atr": 1.2, "rvol": 1.0, "rsi": 0.6, "bollinger": 0.5, "ml": 1.0,
+              "supertrend": 1.5, "stoch": 0.6, "cci": 0.6},
+    "range": {"ema": 0.6, "macd": 0.8, "atr": 0.8, "rvol": 1.0, "rsi": 1.3, "bollinger": 1.5, "ml": 1.0,
+              "supertrend": 0.6, "stoch": 1.3, "cci": 1.3},
 }
+INDICATORS = ("rsi", "macd", "ema", "bollinger", "atr", "rvol", "stoch", "cci", "supertrend")
 
 
 @dataclass
@@ -131,6 +134,28 @@ def compute_frame(df: pd.DataFrame, profile: AnalysisProfile) -> pd.DataFrame:
         out["rvol"] = np.nan
         out["v_rvol"] = np.nan
 
+    # --- Stochastique (14,3) : retour à la moyenne en zones 80/20, croisement %K/%D
+    st = ind.stochastic(df, 14, 3)
+    k, d = st["k"], st["d"]
+    v_st = ((50 - k) / 50 * 0.4).where((k < 80) & (k > 20),
+                                       np.where(k >= 80, -0.8, 0.8))
+    k_up = (k > d) & (k.shift(1) <= d.shift(1)) & (k < 30)
+    k_dn = (k < d) & (k.shift(1) >= d.shift(1)) & (k > 70)
+    v_st = pd.Series(v_st, index=df.index).where(~k_up, 1.0).where(~k_dn, -1.0)
+    out["stoch_k"], out["stoch_d"] = k, d
+    out["v_stoch"] = v_st.clip(-1, 1).fillna(0)
+
+    # --- CCI (20) : retour à la moyenne au-delà de ±100
+    c = ind.cci(df, 20)
+    out["cci"] = c
+    out["v_cci"] = (-c / 200).clip(-1, 1).fillna(0)
+
+    # --- SuperTrend (10,3) : suivi de tendance, retournement = signal fort
+    sd = ind.supertrend(df, 10, 3.0)
+    flip = sd != sd.shift(1)
+    out["supertrend"] = sd
+    out["v_supertrend"] = (sd * 0.6).where(~flip | sd.shift(1).isna(), sd).fillna(0)
+
     # --- Régime
     out["adx"] = ind.adx(df, 14)
     out["regime"] = np.where(out["adx"] >= profile.adx_trend_level, "trend", "range")
@@ -154,7 +179,7 @@ def score_row(row: pd.Series, profile: AnalysisProfile, ml_vote: float | None = 
               ) -> tuple[float, dict[str, float], dict[str, float], list[str]]:
     """Agrège les votes d'une bougie -> (score 0-100, votes, poids effectifs, indicateurs désactivés)."""
     votes: dict[str, float] = {}
-    for name in ("rsi", "macd", "ema", "bollinger", "atr", "rvol"):
+    for name in INDICATORS:
         v = row.get(f"v_{name}")
         if v is not None and not (isinstance(v, float) and math.isnan(v)):
             votes[name] = float(v)
@@ -163,7 +188,7 @@ def score_row(row: pd.Series, profile: AnalysisProfile, ml_vote: float | None = 
 
     regime = row.get("regime", "range")
     mult = REGIME_MULTIPLIERS.get(regime, {}) if profile.regime_filter else {}
-    disabled = [n for n in ("rsi", "macd", "ema", "bollinger", "atr", "rvol") if n not in votes]
+    disabled = [n for n in INDICATORS if n not in votes]
     eff: dict[str, float] = {}
     for name, v in votes.items():
         w = float(profile.weights.get(name, 0)) * mult.get(name, 1.0)
@@ -207,6 +232,7 @@ def evaluate(
             "ema9": row["ema9"], "ema21": row["ema21"], "bb_upper": row["bb_upper"],
             "bb_lower": row["bb_lower"], "bb_pct_b": row["bb_pct_b"], "atr": row["atr"],
             "atr_pct": row["atr_pct"], "rvol": row["rvol"], "adx": row["adx"],
+            "stoch_k": row["stoch_k"], "cci": row["cci"], "supertrend": row["supertrend"],
         },
         disabled=disabled,
     )
@@ -228,7 +254,8 @@ def evaluate(
     sign = 1 if sig.direction == "CALL" else -1
     active = [n for n in eff if n != "ml"]
     sig.aligned = sum(1 for n in active if votes[n] * sign > 0.15)
-    sig.required_aligned = min(len(active), math.ceil(profile.min_aligned * len(active) / 6))
+    # nombre absolu : indicateurs de tendance et de retour à la moyenne ne peuvent pas tous s'accorder
+    sig.required_aligned = min(len(active), profile.min_aligned)
     if sig.aligned < sig.required_aligned:
         return sig.block(f"Seulement {sig.aligned}/{len(active)} indicateurs alignés (min {sig.required_aligned})")
 

@@ -187,12 +187,16 @@ def parse_ssid(raw: str) -> tuple[str, int | None, bool | None]:
 INDICATORS = ["rsi", "macd", "ema", "bollinger", "atr", "rvol"]
 
 
+DEFAULT_NEW_WEIGHTS = {"stoch": 10.0, "cci": 10.0, "supertrend": 15.0}
+
+
 class AnalysisProfile(BaseModel):
     """Profil d'analyse ; un pour l'OTC, un pour le marché réel (Yahoo)."""
 
     weights: dict[str, float] = Field(
         default_factory=lambda: {
             "rsi": 20, "macd": 20, "ema": 20, "bollinger": 15, "atr": 10, "rvol": 15, "ml": 0,
+            "stoch": 10, "cci": 10, "supertrend": 15,
         }
     )
     call_threshold: float = Field(70, ge=50, le=100)
@@ -211,6 +215,9 @@ class AnalysisProfile(BaseModel):
     @field_validator("weights")
     @classmethod
     def _non_negative(cls, v: dict[str, float]) -> dict[str, float]:
+        # réglages enregistrés avant l'ajout d'un indicateur : on complète avec son poids par défaut
+        for k, x in DEFAULT_NEW_WEIGHTS.items():
+            v.setdefault(k, x)
         return {k: max(0.0, float(x)) for k, x in v.items()}
 
 

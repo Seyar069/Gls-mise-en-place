@@ -219,7 +219,7 @@ function renderAnalysis() {
     <ul class="reasons">${s.reasons.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>
     <div class="kv">
       <div>RSI ${fmt(v.rsi, 1)}</div><div>MACD hist ${fmt(v.macd_hist, 6)}</div><div>EMA9 ${fmt(v.ema9, 5)}</div><div>EMA21 ${fmt(v.ema21, 5)}</div>
-      <div>%B ${fmt(v.bb_pct_b, 2)}</div><div>ATR ${fmt(v.atr_pct, 4)}%</div><div>RVOL ${v.rvol == null ? "off" : fmt(v.rvol, 2)}</div><div>ADX ${fmt(v.adx, 1)}</div>
+      <div>%B ${fmt(v.bb_pct_b, 2)}</div><div>ATR ${fmt(v.atr_pct, 4)}%</div><div>RVOL ${v.rvol == null ? "off" : fmt(v.rvol, 2)}</div><div>ADX ${fmt(v.adx, 1)}</div><div>Stoch ${fmt(v.stoch_k, 1)}</div><div>CCI ${fmt(v.cci, 0)}</div><div>SuperTrend ${v.supertrend == null ? "—" : v.supertrend > 0 ? "▲" : "▼"}</div>
     </div>`;
 }
 function renderOpps() {
@@ -317,7 +317,7 @@ function renderModels() {
 }
 
 // ------------------------------------------------------------------ réglages
-const W_LABELS = { rsi: "RSI (14)", macd: "MACD (12,26,9)", ema: "EMA 9/21", bollinger: "Bollinger (20,2)", atr: "ATR (14)", rvol: "Volume relatif", ml: "Modèle ML" };
+const W_LABELS = { rsi: "RSI (14)", macd: "MACD (12,26,9)", ema: "EMA 9/21", bollinger: "Bollinger (20,2)", atr: "ATR (14)", rvol: "Volume relatif", stoch: "Stochastique (14,3)", cci: "CCI (20)", supertrend: "SuperTrend (10,3)", ml: "Modèle ML" };
 function range(path, label, min, max, step, val, hint = "") {
   return `<div class="field" title="${esc(hint)}"><span>${label}</span><input type="range" data-path="${path}" min="${min}" max="${max}" step="${step}" value="${val}"><input type="number" data-path="${path}" min="${min}" max="${max}" step="${step}" value="${val}"></div>`;
 }
