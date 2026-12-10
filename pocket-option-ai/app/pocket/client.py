@@ -357,6 +357,13 @@ class PocketOptionClient:
             "asset": asset, "index": index, "time": end, "offset": period * count, "period": period,
         }))
 
+    async def load_history_pages(self, asset: str, period: int, pages: int = 10, per_page: int = 150) -> None:
+        """Historique long : Pocket Option renvoie ~150 bougies par requête, on remonte page par page."""
+        now = int(time.time())
+        for k in range(pages):
+            await self.load_history(asset, period, count=per_page, end=now - k * per_page * period)
+            await asyncio.sleep(0.3)
+
     async def wait_authenticated(self, timeout: float = 25) -> bool:
         end = time.time() + timeout
         while not self.authenticated and time.time() < end:

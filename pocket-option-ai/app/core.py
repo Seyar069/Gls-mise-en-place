@@ -249,11 +249,11 @@ class TradingApp:
             tf, htf = self.settings.trading.timeframes[str(expiry)]
             prof = self.settings.profile_for(kind_of(asset))
             snap = await self.snapshot(asset, expiry, lookback=2000)
-            if len(snap.df) < 600 and snap.source == "pocket_option" and hasattr(self.client, "load_history"):
-                try:  # plus d'historique pour la prochaine validation
-                    await self.client.load_history(asset, tf, count=1500)
-                except Exception:
-                    pass
+            if len(snap.df) < 600 and snap.source == "pocket_option" and hasattr(self.client, "load_history_pages"):
+                try:  # plus d'historique (page par page) pour la prochaine validation
+                    await self.client.load_history_pages(asset, tf, pages=12)
+                except Exception as e:
+                    log.warning("Historique %s %ss : chargement complémentaire impossible (%s)", asset, tf, e)
             try:
                 bt = await asyncio.to_thread(run_backtest, snap.df, prof, tf, expiry, pay,
                                              htf if prof.mtf_confirm else None)
@@ -262,6 +262,8 @@ class TradingApp:
             except ValueError as e:
                 v = {"ts": time.time() - self.VALIDATION_TTL_S + 120, "trades": 0, "win_rate": None,
                      "bars": len(snap.df), "error": str(e)}
+            if v["trades"] < rk.validation_min_trades:
+                v["ts"] = time.time() - self.VALIDATION_TTL_S + 120  # historique en cours de chargement : réessai dans 2 min
             self._validation[key] = v
             log.info("Validation %s %s min : %s trades simulés, réussite %s (seuil %.1f%% + %.0f) sur %s bougies",
                      asset, expiry, v["trades"], f"{v['win_rate']}%" if v["win_rate"] is not None else "—", breakeven, rk.validation_margin_pct, v["bars"])

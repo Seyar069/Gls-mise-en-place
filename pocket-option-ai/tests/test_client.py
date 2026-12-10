@@ -114,3 +114,24 @@ def test_timezone_offset_corrected():
     assert c3._history_shift([now - 86400 * 2]) == 0    # vrai historique ancien : intact
     c2 = PocketOptionClient(EnvSettings(ssid="S", uid=1), store)
     assert abs(c2._fix_tick_time(now - 3 * 3600) - now) < 1  # fuseau à l'ouest
+
+
+async def test_history_pages_go_back_in_time(monkeypatch):
+    import app.pocket.client as cm
+    c = PocketOptionClient(EnvSettings(), CandleStore())
+    sent = []
+
+    async def send(msg):
+        sent.append(msg)
+
+    async def no_sleep(_):
+        pass
+
+    c._send = send
+    monkeypatch.setattr(cm.asyncio, "sleep", no_sleep)
+    await c.load_history_pages("EURUSD", 60, pages=3)
+    payloads = [json.loads(m[2:])[1] for m in sent]
+    assert [p["offset"] for p in payloads] == [9000] * 3
+    ends = [p["time"] for p in payloads]
+    assert ends[0] - ends[1] == 9000 and ends[1] - ends[2] == 9000
+    assert len(c._history_index) == 3
