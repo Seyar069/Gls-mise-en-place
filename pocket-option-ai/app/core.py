@@ -232,7 +232,8 @@ class TradingApp:
         blocked = record.get("details", {}).get("data", {}).get("blocked")
         decision = self.risk.check(
             mode=mode, asset=record["asset"], payout=record.get("payout"),
-            confidence=record["confidence"], min_confidence=prof.min_confidence,
+            # trade manuel = décision de l'utilisateur : pas de seuil de confiance (les autres limites restent)
+            confidence=record["confidence"], min_confidence=0 if source == "manual" else prof.min_confidence,
             broker_balance=self.client.balance if mode != "paper" else None, cfg=rk, data_blocked=blocked,
         )
         st = self.risk.status(mode, self.client.balance, rk)
