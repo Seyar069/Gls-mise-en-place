@@ -218,8 +218,12 @@ class TradingApp:
         if sig["confidence"] >= ncfg.min_confidence:  # mode silencieux sous le seuil
             title, body = format_signal(record)
             await self.notifier.send(title, body, ncfg, "signal", record)
+        log.info("Signal %s %s %s min · confiance %.1f · payout %s%%", record["asset"], record["direction"],
+                 record["expiry_min"], record["confidence"], record.get("payout"))
         if self.settings.trading.auto_trade:
-            await self.try_trade(record, source="auto")
+            out = await self.try_trade(record, source="auto")
+            if not out["ok"]:
+                log.info("Auto-trade %s : pas de trade (%s)", self.settings.trading.mode, " ; ".join(out["reasons"]))
 
     async def try_trade(self, record: dict[str, Any], source: str = "manual") -> dict[str, Any]:
         tr, rk = self.settings.trading, self.settings.risk
