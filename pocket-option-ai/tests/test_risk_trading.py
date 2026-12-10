@@ -56,6 +56,18 @@ def test_consecutive_losses_pause():
     assert not d.allowed and any("Pause" in r for r in d.reasons)
 
 
+def test_consecutive_losses_across_midnight():
+    # 3 pertes hier soir + 2 ce matin = 5 d'affilée : la pause doit s'appliquer (usage non-stop)
+    db = Database(":memory:")
+    for i in range(5):
+        trade(db, "loss", -1, ago=(5 - i) * 3 * 3600)
+    rm = RiskManager(db, "UTC")
+    cfg = RiskSettings(max_consecutive_losses=5, pause_minutes=600, daily_loss_limit_pct=100)
+    assert rm.status("paper", None, cfg)["consecutive_losses"] == 5
+    trade(db, "win", 0.9, ago=60)
+    assert rm.status("paper", None, cfg)["consecutive_losses"] == 0
+
+
 def test_max_trades():
     db = Database(":memory:")
     for i in range(3):

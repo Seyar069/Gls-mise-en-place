@@ -346,8 +346,8 @@ function renderSettings() {
     range(`${pp}.rsi_oversold`, "RSI survente", 10, 45, 1, p.rsi_oversold);
   const r = s.risk;
   $("#risk-form").innerHTML =
-    range("risk.daily_loss_limit_pct", "Perte quotidienne max (% capital)", 0.5, 30, 0.5, r.daily_loss_limit_pct) +
-    range("risk.max_trades_per_day", "Trades max / jour", 1, 100, 1, r.max_trades_per_day) +
+    range("risk.daily_loss_limit_pct", "Perte quotidienne max (% capital, 100 = sans limite)", 0.5, 100, 0.5, r.daily_loss_limit_pct) +
+    range("risk.max_trades_per_day", "Trades max / jour", 1, 500, 1, r.max_trades_per_day) +
     selectF("risk.stake_mode", "Type de mise", r.stake_mode, [["fixed", "Fixe"], ["percent", "% du solde"]]) +
     num("risk.stake_fixed", "Mise fixe", r.stake_fixed, 0.5) +
     range("risk.stake_percent", "Mise en % du solde", 0.1, 10, 0.1, r.stake_percent) +
@@ -356,7 +356,7 @@ function renderSettings() {
     range("risk.min_payout", "Payout minimum (%)", 50, 95, 1, r.min_payout) +
     range("risk.max_data_age_s", "Âge max des données (s)", 30, 900, 10, r.max_data_age_s) +
     range("risk.max_price_deviation_pct", "Écart max Yahoo / PO (%)", 0.01, 1, 0.01, r.max_price_deviation_pct) +
-    range("risk.safe_mode_drawdown_pct", "Mode safe : drawdown max (%)", 1, 50, 1, r.safe_mode_drawdown_pct) +
+    range("risk.safe_mode_drawdown_pct", "Mode safe : drawdown max (%, 100 = désactivé)", 1, 100, 1, r.safe_mode_drawdown_pct) +
     num("risk.paper_start_balance", "Capital initial paper trading", r.paper_start_balance, 100);
   const n = s.notifications, conf = state.status?.notifications || {};
   const ch = (k, l) => `<div class="field check"><span>${l} ${k !== "browser" && !conf[k] ? '<span class="muted">(non configuré dans .env)</span>' : ""}</span>

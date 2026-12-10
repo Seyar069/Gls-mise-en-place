@@ -84,9 +84,11 @@ class RiskManager:
         bal = self.balance(mode, broker_balance, cfg)
         start_bal = bal - pnl_today
         loss_limit = start_bal * cfg.daily_loss_limit_pct / 100
+        all_mode = self.db.trades(mode=mode)
+        # série de pertes comptée sur les derniers trades fermés, même d'un jour sur l'autre (usage non-stop)
         streak = 0
         last_loss_at = None
-        for t in reversed(closed_today):
+        for t in reversed([t for t in all_mode if t["result"]]):
             if t["result"] == "loss":
                 streak += 1
                 last_loss_at = last_loss_at or (t["closed_at"] or t["expires_at"])
@@ -97,7 +99,6 @@ class RiskManager:
             until = last_loss_at + cfg.pause_minutes * 60
             if until > now:
                 paused_until = until
-        all_mode = self.db.trades(mode=mode)
         base = cfg.paper_start_balance if mode == "paper" else max(0.0, bal - sum(t["pnl"] or 0 for t in all_mode if t["result"]))
         dd = equity_stats(all_mode, base)["max_drawdown_pct"] if all_mode else 0.0
         return {
