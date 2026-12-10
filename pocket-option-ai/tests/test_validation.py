@@ -89,3 +89,14 @@ async def test_inverse_rejected_when_recent_part_loses(monkeypatch):
     app.settings.risk.validation_margin_pct = 0
     why = await app.validate("EURUSD_otc", 3, 86)
     assert why and ("récente" in why or "ne gagne que" in why)
+
+
+async def test_stale_validation_used_at_signal_time(monkeypatch):
+    app = make_app(monkeypatch, win_rate=60.0)
+    assert await app.validate("EURUSD_otc", 3, 86) is None
+    app._validation["EURUSD_otc|3"]["ts"] -= 1200  # périmé (> 15 min) mais < 1 h
+    calls = []
+    monkeypatch.setattr(core_mod, "run_backtest", lambda *a, **k: calls.append(1) or
+                        {"bars": 900, "stats": {"trades": 40, "win_rate": 60.0}})
+    assert await app.validate("EURUSD_otc", 3, 86, max_age=app.VALIDATION_STALE_OK_S) is None
+    assert not calls  # pas de backtest bloquant au moment du signal

@@ -103,6 +103,7 @@ class TradingApp:
         self.latest: dict[str, dict[str, Any]] = {}
         self._emitted: dict[str, int] = {}
         self._validation: dict[str, dict[str, Any]] = {}
+        self._refreshing: set[str] = set()
         self._history_requested: dict[tuple[str, int], float] = {}
         self._payout_alerted: dict[str, bool] = {}
         self._tasks: list[asyncio.Task] = []
@@ -243,6 +244,15 @@ class TradingApp:
                         return
 
     VALIDATION_TTL_S = 900
+    VALIDATION_STALE_OK_S = 3600  # au moment d'un signal, un résultat de moins d'1 h reste utilisable
+
+    async def _refresh_validation(self, asset: str, expiry: int, payout: float | None) -> None:
+        try:
+            await self.validate(asset, expiry, payout)
+        except Exception as e:
+            log.warning("Validation %s/%s échouée : %s", asset, expiry, e)
+        finally:
+            self._refreshing.discard(f"{asset}|{expiry}")
 
     async def _load_long_history(self, asset: str, tf: int) -> None:
         try:
@@ -250,7 +260,7 @@ class TradingApp:
         except Exception as e:
             log.warning("Historique %s %ss : chargement complémentaire impossible (%s)", asset, tf, e)
 
-    async def validate(self, asset: str, expiry: int, payout: float | None) -> str | None:
+    async def validate(self, asset: str, expiry: int, payout: float | None, max_age: float | None = None) -> str | None:
         """Raison de refuser un trade automatique, ou None s'il est validé.
 
         1. Backtest de la stratégie actuelle sur l'historique récent de la paire et de la durée
@@ -278,7 +288,7 @@ class TradingApp:
         # 1. backtest récent (mis en cache 15 min)
         key = f"{asset}|{expiry}"
         v = self._validation.get(key)
-        if not v or time.time() - v["ts"] > self.VALIDATION_TTL_S:
+        if not v or time.time() - v["ts"] > (max_age or self.VALIDATION_TTL_S):
             tf, htf = self.settings.trading.timeframes[str(expiry)]
             prof = self.settings.profile_for(kind_of(asset))
             snap = await self.snapshot(asset, expiry, lookback=VALIDATION_BARS)
@@ -369,7 +379,19 @@ class TradingApp:
         if st["safe_mode_triggered"] and mode == "real":
             await self._enter_safe_mode(st)
         if decision.allowed and source == "auto":
-            why = await self.validate(record["asset"], record["expiry_min"], record.get("payout"))
+            asset, expiry = record["asset"], record["expiry_min"]
+            v = self._validation.get(f"{asset}|{expiry}")
+            if v and time.time() - v["ts"] > self.VALIDATION_TTL_S and f"{asset}|{expiry}" not in self._refreshing:
+                # résultat un peu ancien : on décide tout de suite avec lui (le backtest prend ~25 s
+                # sur téléphone, l'entrée serait trop tardive) et on le rafraîchit en arrière-plan
+                self._refreshing.add(f"{asset}|{expiry}")
+                self._tasks = [t for t in self._tasks if not t.done()]
+                self._tasks.append(asyncio.create_task(self._refresh_validation(asset, expiry, record.get("payout"))))
+            why = await self.validate(asset, expiry, record.get("payout"), max_age=self.VALIDATION_STALE_OK_S)
+            late = time.time() - record.get("ts", time.time())
+            max_late = max(10.0, expiry * 60 * 0.1)
+            if not why and late > max_late:
+                why = f"Signal trop ancien ({late:.0f} s > {max_late:.0f} s) : entrée trop tardive, trade annulé"
             if why:
                 decision.allowed = False
                 decision.reasons.append(why)
