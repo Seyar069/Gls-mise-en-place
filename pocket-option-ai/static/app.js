@@ -357,6 +357,10 @@ function renderSettings() {
     range("risk.max_data_age_s", "Âge max des données (s)", 30, 900, 10, r.max_data_age_s) +
     range("risk.max_price_deviation_pct", "Écart max Yahoo / PO (%)", 0.01, 1, 0.01, r.max_price_deviation_pct) +
     range("risk.safe_mode_drawdown_pct", "Mode safe : drawdown max (%, 100 = désactivé)", 1, 100, 1, r.safe_mode_drawdown_pct) +
+    check("risk.validation_enabled", "Validation par backtest avant chaque trade auto", r.validation_enabled) +
+    range("risk.validation_min_trades", "Validation : trades simulés minimum", 5, 200, 1, r.validation_min_trades) +
+    range("risk.validation_margin_pct", "Validation : marge au-dessus du seuil de rentabilité (points)", 0, 15, 0.5, r.validation_margin_pct) +
+    range("risk.validation_live_trades", "Validation : vrais trades récents examinés", 3, 50, 1, r.validation_live_trades) +
     num("risk.paper_start_balance", "Capital initial paper trading", r.paper_start_balance, 100);
   const n = s.notifications, conf = state.status?.notifications || {};
   const ch = (k, l) => `<div class="field check"><span>${l} ${k !== "browser" && !conf[k] ? '<span class="muted">(non configuré dans .env)</span>' : ""}</span>

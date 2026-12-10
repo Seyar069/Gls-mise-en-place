@@ -227,6 +227,12 @@ class RiskSettings(BaseModel):
     max_price_deviation_pct: float = Field(0.10, ge=0.001, le=10)
     safe_mode_drawdown_pct: float = Field(15, ge=1, le=100)
     paper_start_balance: float = Field(1000, ge=10)
+    # Validation avant chaque trade automatique : la stratégie doit avoir gagné sur l'historique récent
+    # de CETTE paire et de CETTE durée (backtest), et ne pas perdre sur les vrais trades récents.
+    validation_enabled: bool = True
+    validation_min_trades: int = Field(20, ge=5, le=500)
+    validation_margin_pct: float = Field(3, ge=0, le=30, description="Points au-dessus du seuil de rentabilité")
+    validation_live_trades: int = Field(10, ge=3, le=100)
 
 
 class NotificationSettings(BaseModel):

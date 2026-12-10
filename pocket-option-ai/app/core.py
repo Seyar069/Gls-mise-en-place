@@ -76,6 +76,7 @@ class TradingApp:
         self.notifier = Notifier(self.hub.broadcast, self.db)
         self.latest: dict[str, dict[str, Any]] = {}
         self._emitted: dict[str, int] = {}
+        self._validation: dict[str, dict[str, Any]] = {}
         self._payout_alerted: dict[str, bool] = {}
         self._tasks: list[asyncio.Task] = []
         self.started_at = time.time()
@@ -144,14 +145,14 @@ class TradingApp:
         a = self.client.assets.get(asset)
         return float(a["payout"]) if a and a.get("payout") is not None else None
 
-    async def snapshot(self, asset: str, expiry: int) -> MarketSnapshot:
+    async def snapshot(self, asset: str, expiry: int, lookback: int | None = None) -> MarketSnapshot:
         tf, htf = self.settings.trading.timeframes[str(expiry)]
         prof = self.settings.profile_for(kind_of(asset))
         return await self.router.snapshot(
             asset, tf, htf, symbol_map=self.settings.symbol_map,
             max_age_s=self.settings.risk.max_data_age_s,
             max_dev_pct=self.settings.risk.max_price_deviation_pct,
-            yahoo_poll_s=self.settings.trading.yahoo_poll_s, lookback=prof.lookback + 60,
+            yahoo_poll_s=self.settings.trading.yahoo_poll_s, lookback=lookback or prof.lookback + 60,
             fallback_po=self.settings.trading.real_fallback_pocket_option,
         )
 
@@ -201,6 +202,76 @@ class TradingApp:
         # meilleures opportunités en premier
         for res in sorted(best, key=lambda r: -r["signal"]["confidence"]):
             await self._handle_signal(res)
+        # auto-trade : préparer à l'avance une validation périmée par passage (évite d'attendre le
+        # backtest au moment du signal, ce qui retarderait l'entrée)
+        if tr.auto_trade and self.settings.risk.validation_enabled:
+            for asset in list(tr.watchlist):
+                for expiry in list(tr.expiries):
+                    v = self._validation.get(f"{asset}|{expiry}")
+                    if not v or time.time() - v["ts"] > self.VALIDATION_TTL_S:
+                        try:
+                            await self.validate(asset, expiry, self.payout_of(asset))
+                        except Exception as e:
+                            log.warning("Validation %s/%s échouée : %s", asset, expiry, e)
+                        return
+
+    VALIDATION_TTL_S = 900
+
+    async def validate(self, asset: str, expiry: int, payout: float | None) -> str | None:
+        """Raison de refuser un trade automatique, ou None s'il est validé.
+
+        1. Backtest de la stratégie actuelle sur l'historique récent de la paire et de la durée
+           (même source de données que le signal : jamais de mélange OTC / Yahoo).
+        2. Résultat des vrais trades récents (démo/réel) sur cette paire et cette durée.
+        Un trade n'est accepté que si le taux de réussite dépasse le seuil de rentabilité
+        (100 / (100 + payout)) d'au moins `validation_margin_pct` points.
+        """
+        rk, mode = self.settings.risk, self.settings.trading.mode
+        if not rk.validation_enabled:
+            return None
+        pay = payout or 80.0
+        breakeven = 100 / (100 + pay) * 100
+        need = breakeven + rk.validation_margin_pct
+
+        # 2. vrais trades récents
+        live = [t for t in self.db.trades(mode=mode) if t["asset"] == asset and t["expiry_min"] == expiry
+                and t["result"] in ("win", "loss")][-rk.validation_live_trades:]
+        if len(live) >= rk.validation_live_trades:
+            wr = sum(t["result"] == "win" for t in live) / len(live) * 100
+            if wr < breakeven:
+                return (f"Validation : {wr:.0f}% de réussite sur les {len(live)} derniers trades {mode} "
+                        f"{asset} {expiry} min (seuil {breakeven:.0f}%)")
+
+        # 1. backtest récent (mis en cache 15 min)
+        key = f"{asset}|{expiry}"
+        v = self._validation.get(key)
+        if not v or time.time() - v["ts"] > self.VALIDATION_TTL_S:
+            tf, htf = self.settings.trading.timeframes[str(expiry)]
+            prof = self.settings.profile_for(kind_of(asset))
+            snap = await self.snapshot(asset, expiry, lookback=2000)
+            if len(snap.df) < 600 and snap.source == "pocket_option" and hasattr(self.client, "load_history"):
+                try:  # plus d'historique pour la prochaine validation
+                    await self.client.load_history(asset, tf, count=1500)
+                except Exception:
+                    pass
+            try:
+                bt = await asyncio.to_thread(run_backtest, snap.df, prof, tf, expiry, pay,
+                                             htf if prof.mtf_confirm else None)
+                st = bt["stats"]
+                v = {"ts": time.time(), "trades": st["trades"], "win_rate": st["win_rate"], "bars": bt["bars"]}
+            except ValueError as e:
+                v = {"ts": time.time() - self.VALIDATION_TTL_S + 120, "trades": 0, "win_rate": None,
+                     "bars": len(snap.df), "error": str(e)}
+            self._validation[key] = v
+            log.info("Validation %s %s min : %s trades simulés, réussite %s (seuil %.1f%% + %.0f) sur %s bougies",
+                     asset, expiry, v["trades"], f"{v['win_rate']}%" if v["win_rate"] is not None else "—", breakeven, rk.validation_margin_pct, v["bars"])
+        if v["trades"] < rk.validation_min_trades:
+            return (f"Validation : historique insuffisant ({v['trades']} trades simulés sur {v['bars']} bougies, "
+                    f"minimum {rk.validation_min_trades})")
+        if (v["win_rate"] or 0) < need:
+            return (f"Validation : la stratégie ne gagne que {v['win_rate']:.1f}% sur l'historique récent "
+                    f"de {asset} {expiry} min (il faut {need:.1f}%)")
+        return None
 
     async def _handle_signal(self, res: dict[str, Any]) -> None:
         sig = res["signal"]
@@ -243,6 +314,11 @@ class TradingApp:
         st = self.risk.status(mode, self.client.balance, rk)
         if st["safe_mode_triggered"] and mode == "real":
             await self._enter_safe_mode(st)
+        if decision.allowed and source == "auto":
+            why = await self.validate(record["asset"], record["expiry_min"], record.get("payout"))
+            if why:
+                decision.allowed = False
+                decision.reasons.append(why)
         if not decision.allowed:
             await self.hub.broadcast({"type": "risk_block", "data": {"asset": record["asset"], "reasons": decision.reasons}})
             return {"ok": False, "reasons": decision.reasons}

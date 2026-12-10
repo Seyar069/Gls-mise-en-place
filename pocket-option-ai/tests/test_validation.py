@@ -1,0 +1,50 @@
+import time
+from types import SimpleNamespace
+
+import pandas as pd
+
+import app.core as core_mod
+from app.config import EnvSettings
+from app.core import TradingApp
+from app.db import Database
+
+
+def make_app(monkeypatch, win_rate, trades=40):
+    app = TradingApp(EnvSettings(), Database(":memory:"))
+    app.settings.trading.mode = "real"
+
+    async def snap(asset, expiry, lookback=None):
+        return SimpleNamespace(df=pd.DataFrame({"time": range(900)}), source="pocket_option")
+
+    app.snapshot = snap
+    monkeypatch.setattr(core_mod, "run_backtest",
+                        lambda *a, **k: {"bars": 900, "stats": {"trades": trades, "win_rate": win_rate}})
+    return app
+
+
+async def test_validation_blocks_losing_backtest(monkeypatch):
+    app = make_app(monkeypatch, win_rate=50.0)  # seuil à 86 % de payout : 53,8 % + 3
+    why = await app.validate("EURUSD_otc", 3, 86)
+    assert why and "ne gagne que 50.0%" in why
+
+
+async def test_validation_accepts_winning_backtest(monkeypatch):
+    app = make_app(monkeypatch, win_rate=60.0)
+    assert await app.validate("EURUSD_otc", 3, 86) is None
+
+
+async def test_validation_needs_enough_simulated_trades(monkeypatch):
+    app = make_app(monkeypatch, win_rate=70.0, trades=8)
+    assert "insuffisant" in await app.validate("EURUSD_otc", 3, 86)
+
+
+async def test_validation_blocks_losing_live_trades(monkeypatch):
+    app = make_app(monkeypatch, win_rate=70.0)
+    now = time.time()
+    for i in range(10):
+        app.db.insert_trade({"opened_at": now - 1000 + i, "expires_at": now, "closed_at": now,
+                             "asset": "EURUSD_otc", "kind": "otc", "source": "pocket_option", "mode": "real",
+                             "direction": "CALL", "expiry_min": 3, "amount": 1, "payout": 86,
+                             "entry_price": 1, "exit_price": 1, "result": "win" if i < 3 else "loss",
+                             "pnl": 0.86 if i < 3 else -1})
+    assert "derniers trades real" in await app.validate("EURUSD_otc", 3, 86)
