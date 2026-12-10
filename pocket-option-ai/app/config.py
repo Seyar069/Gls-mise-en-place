@@ -240,6 +240,9 @@ class RiskSettings(BaseModel):
     validation_min_trades: int = Field(20, ge=5, le=500)
     validation_margin_pct: float = Field(3, ge=0, le=30, description="Points au-dessus du seuil de rentabilité")
     validation_live_trades: int = Field(10, ge=3, le=100)
+    # Stratégie adaptative : si, sur une paire, les signaux inversés gagnent mieux (choix fait sur les
+    # 70 % les plus anciens de l'historique, confirmé sur les 30 % les plus récents), on trade à l'inverse.
+    validation_allow_inverse: bool = True
 
 
 class NotificationSettings(BaseModel):

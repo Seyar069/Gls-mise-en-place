@@ -57,3 +57,35 @@ def test_trade_opened_message():
                                        "entry_price": 0.93512})
     assert "Trade real ouvert : EURCHF_otc PUT" in title
     assert "Expiration : 5 min" in body and "Mise : 1.0" in body
+
+
+def _bt_trades(results):
+    return [{"result": r, "pnl": 0.9 if r == "win" else -1, "expires_at": i, "closed_at": i}
+            for i, r in enumerate(results)]
+
+
+def test_choose_variant_picks_inverse_when_signals_lose():
+    from app.core import choose_variant
+    trades = _bt_trades(["loss", "loss", "win"] * 40)  # 33 % en suivant -> 67 % en inversant
+    ch = choose_variant(trades, allow_inverse=True)
+    assert ch["variant"] == "inverse" and ch["win_rate"] > 60 and ch["test_wr"] > 60
+    assert choose_variant(trades, allow_inverse=False)["variant"] == "follow"
+
+
+async def test_auto_trade_inverts_signal_when_inverse_validated(monkeypatch):
+    app = make_app(monkeypatch, win_rate=33.0, trades=120)
+    monkeypatch.setattr(core_mod, "run_backtest", lambda *a, **k: {
+        "bars": 900, "stats": {"trades": 120, "win_rate": 33.0}, "trades": _bt_trades(["loss", "loss", "win"] * 40)})
+    assert await app.validate("EURUSD_otc", 3, 86) is None
+    assert app.validated_variant("EURUSD_otc", 3) == "inverse"
+
+
+async def test_inverse_rejected_when_recent_part_loses(monkeypatch):
+    app = make_app(monkeypatch, win_rate=50.0, trades=100)
+    # ancien : les signaux perdent (l'inverse gagne) ; récent : l'inverse perd -> refus
+    res = ["loss"] * 70 + ["win"] * 30
+    monkeypatch.setattr(core_mod, "run_backtest", lambda *a, **k: {
+        "bars": 900, "stats": {"trades": 100, "win_rate": 30.0}, "trades": _bt_trades(res)})
+    app.settings.risk.validation_margin_pct = 0
+    why = await app.validate("EURUSD_otc", 3, 86)
+    assert why and ("récente" in why or "ne gagne que" in why)

@@ -27,6 +27,28 @@ from .trading import Executor
 log = logging.getLogger("core")
 
 
+def _wr(trades: list[dict[str, Any]], inverse: bool = False) -> float | None:
+    wins = sum(t["result"] == ("loss" if inverse else "win") for t in trades)
+    decided = sum(t["result"] in ("win", "loss") for t in trades)
+    return round(wins / decided * 100, 2) if decided else None
+
+
+def choose_variant(trades: list[dict[str, Any]], allow_inverse: bool, test_share: float = 0.3) -> dict[str, Any]:
+    """Choisit « suivre » ou « inverser » les signaux d'après les trades simulés (ordre chronologique).
+
+    Le choix se fait sur la partie ancienne (70 %) ; la partie récente (30 %), jamais utilisée pour
+    choisir, sert de contrôle hors échantillon.
+    """
+    k = int(len(trades) * (1 - test_share))
+    train, test = trades[:k], trades[k:]
+    out = {}
+    for name in ("follow", "inverse") if allow_inverse else ("follow",):
+        inv = name == "inverse"
+        out[name] = {"win_rate": _wr(trades, inv), "train_wr": _wr(train, inv), "test_wr": _wr(test, inv)}
+    best = max(out, key=lambda n: (out[n]["train_wr"] or 0, n == "follow"))
+    return {"variant": best, "test_trades": len(test), **out[best], "all": out}
+
+
 def clean(o: Any) -> Any:
     """Rend un objet sérialisable JSON (NaN -> None)."""
     if isinstance(o, float):
@@ -271,24 +293,39 @@ class TradingApp:
                 self._tasks.append(asyncio.create_task(self._load_long_history(asset, tf)))
             try:
                 bt = await asyncio.to_thread(run_backtest, snap.df, prof, tf, expiry, pay,
-                                             htf if prof.mtf_confirm else None)
+                                             htf if prof.mtf_confirm else None, max_trades_shown=100_000)
                 st = bt["stats"]
-                v = {"ts": time.time(), "trades": st["trades"], "win_rate": st["win_rate"], "bars": bt["bars"]}
+                ch = choose_variant(bt.get("trades") or [], rk.validation_allow_inverse)
+                v = {"ts": time.time(), "trades": st["trades"], "win_rate": st["win_rate"], "bars": bt["bars"],
+                     "variant": "follow", "test_wr": ch["test_wr"]}
+                if bt.get("trades") and ch["win_rate"] is not None:
+                    v.update(variant=ch["variant"], win_rate=ch["win_rate"])
             except ValueError as e:
                 v = {"ts": time.time() - self.VALIDATION_TTL_S + 120, "trades": 0, "win_rate": None,
                      "bars": len(snap.df), "error": str(e)}
             if v["trades"] < rk.validation_min_trades:
                 v["ts"] = time.time() - self.VALIDATION_TTL_S + 120  # historique en cours de chargement : réessai dans 2 min
             self._validation[key] = v
-            log.info("Validation %s %s min : %s trades simulés, réussite %s (seuil %.1f%% + %.0f) sur %s bougies",
-                     asset, expiry, v["trades"], f"{v['win_rate']}%" if v["win_rate"] is not None else "—", breakeven, rk.validation_margin_pct, v["bars"])
+            log.info("Validation %s %s min : %s trades simulés, réussite %s%s (récent %s) (seuil %.1f%% + %.0f) sur %s bougies",
+                     asset, expiry, v["trades"], f"{v['win_rate']}%" if v["win_rate"] is not None else "—",
+                     " en INVERSÉ" if v.get("variant") == "inverse" else "",
+                     f"{v['test_wr']}%" if v.get("test_wr") is not None else "—",
+                     breakeven, rk.validation_margin_pct, v["bars"])
         if v["trades"] < rk.validation_min_trades:
             return (f"Validation : historique insuffisant ({v['trades']} trades simulés sur {v['bars']} bougies, "
                     f"minimum {rk.validation_min_trades})")
+        inv = " (signaux inversés)" if v.get("variant") == "inverse" else ""
         if (v["win_rate"] or 0) < need:
-            return (f"Validation : la stratégie ne gagne que {v['win_rate']:.1f}% sur l'historique récent "
+            return (f"Validation : la stratégie{inv} ne gagne que {v['win_rate']:.1f}% sur l'historique récent "
                     f"de {asset} {expiry} min (il faut {need:.1f}%)")
+        if v.get("test_wr") is not None and v["test_wr"] < breakeven:
+            return (f"Validation : sur la partie la plus récente de l'historique, la stratégie{inv} ne gagne que "
+                    f"{v['test_wr']:.1f}% sur {asset} {expiry} min (seuil {breakeven:.1f}%)")
         return None
+
+    def validated_variant(self, asset: str, expiry: int) -> str:
+        v = self._validation.get(f"{asset}|{expiry}") or {}
+        return v.get("variant", "follow") if self.settings.risk.validation_allow_inverse else "follow"
 
     async def _handle_signal(self, res: dict[str, Any]) -> None:
         sig = res["signal"]
@@ -336,6 +373,12 @@ class TradingApp:
             if why:
                 decision.allowed = False
                 decision.reasons.append(why)
+            elif self.validated_variant(record["asset"], record["expiry_min"]) == "inverse":
+                # sur cette paire/durée, l'historique montre que le signal inverse gagne : on le suit
+                record = {**record, "direction": "PUT" if record["direction"] == "CALL" else "CALL",
+                          "reasons": [*(record.get("reasons") or []), "Signal inversé (stratégie adaptative)"]}
+                log.info("Auto-trade : signal %s %s min inversé → %s", record["asset"], record["expiry_min"],
+                         record["direction"])
         if not decision.allowed:
             await self.hub.broadcast({"type": "risk_block", "data": {"asset": record["asset"], "reasons": decision.reasons}})
             return {"ok": False, "reasons": decision.reasons}

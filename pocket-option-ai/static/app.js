@@ -361,6 +361,7 @@ function renderSettings() {
     range("risk.validation_min_trades", "Validation : trades simulés minimum", 5, 200, 1, r.validation_min_trades) +
     range("risk.validation_margin_pct", "Validation : marge au-dessus du seuil de rentabilité (points)", 0, 15, 0.5, r.validation_margin_pct) +
     range("risk.validation_live_trades", "Validation : vrais trades récents examinés", 3, 50, 1, r.validation_live_trades) +
+    check("risk.validation_allow_inverse", "Stratégie adaptative : inverser les signaux sur les paires où l'inverse gagne", r.validation_allow_inverse) +
     num("risk.paper_start_balance", "Capital initial paper trading", r.paper_start_balance, 100);
   const n = s.notifications, conf = state.status?.notifications || {};
   const ch = (k, l) => `<div class="field check"><span>${l} ${k !== "browser" && !conf[k] ? '<span class="muted">(non configuré dans .env)</span>' : ""}</span>
