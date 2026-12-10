@@ -7,6 +7,7 @@ Le trading réel exige TROIS conditions :
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import Any
@@ -26,6 +27,7 @@ class Executor:
         self.store = store
         self.env = env
         self.real_confirmed = False
+        self._order_lock = asyncio.Lock()   # un seul ordre en vol à la fois
 
     # ------------------------------------------------------------ réel
     def confirm_real(self, phrase: str) -> None:
@@ -61,11 +63,29 @@ class Executor:
             "entry_price": self.current_price(signal["asset"], price_fallback),
         }
         if mode in ("demo", "real"):
-            await self.client.set_demo(mode == "demo")
-            res = await self.client.open_order(signal["asset"], signal["direction"], amount, expiry_s)
-            trade["broker_id"] = res.broker_id
-            if res.open_price:
-                trade["entry_price"] = res.open_price
+            if self._order_lock.locked():
+                raise RuntimeError("Un ordre est déjà en cours d'envoi : attendez sa confirmation")
+            async with self._order_lock:
+                await self.client.set_demo(mode == "demo")
+                try:
+                    res = await self.client.open_order(signal["asset"], signal["direction"], amount, expiry_s)
+                except asyncio.TimeoutError:
+                    # L'ordre a pu être exécuté sans que la confirmation arrive : on l'inscrit quand même
+                    # (il compte dans les limites) et on coupe le réel jusqu'à vérification manuelle.
+                    trade["broker_id"] = None
+                    trade["entry_price"] = trade["entry_price"] or price_fallback or 0.0
+                    trade["id"] = self.db.insert_trade(trade)
+                    if mode == "real":
+                        self.real_confirmed = False
+                    log.error("Ordre %s %s %s envoyé SANS confirmation de Pocket Option (trade #%s inscrit). "
+                              "Vérifiez l'onglet Transactions de Pocket Option.%s", mode, signal["asset"],
+                              signal["direction"], trade["id"],
+                              " Trading réel suspendu : reconfirmez-le après vérification." if mode == "real" else "")
+                    raise RuntimeError("Ordre envoyé sans confirmation de Pocket Option : vérifiez vos Transactions"
+                                       + (" (trading réel suspendu)" if mode == "real" else ""))
+                trade["broker_id"] = res.broker_id
+                if res.open_price:
+                    trade["entry_price"] = res.open_price
         if trade["entry_price"] is None:
             raise RuntimeError("Prix d'entrée indisponible")
         trade["id"] = self.db.insert_trade(trade)

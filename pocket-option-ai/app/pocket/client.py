@@ -221,6 +221,10 @@ class PocketOptionClient:
             self._preauth_seen = getattr(self, "_preauth_seen", 0) + 1
             if self._preauth_seen <= 15:
                 log.info("Événement reçu avant authentification : %s", event or "?")
+        if "rder" in event or "deal" in event.lower():
+            # diagnostic des ordres : nom de l'événement et champs reçus (pas de secret dans un ordre)
+            keys = sorted(data) if isinstance(data, dict) else type(data).__name__
+            log.info("Événement ordre : %s %s", event, keys)
         if event == "successauth":
             self.authenticated = True
             self.last_error = None

@@ -118,3 +118,29 @@ def test_broker_close_uses_pocket_option_profit(profit, result, pnl, payout):
     t = db.get_trade(tid)
     assert (t["result"], t["pnl"], t["payout"]) == (result, pnl, payout)
     assert t["entry_price"] == 1.2502
+
+
+async def test_unconfirmed_real_order_is_recorded_and_suspends_real():
+    import asyncio as aio
+
+    class Env:
+        allow_real = True
+
+    class Client:
+        sent = 0
+        async def set_demo(self, demo): pass
+        async def open_order(self, *a, **k):
+            Client.sent += 1
+            raise aio.TimeoutError()
+
+    db = Database(":memory:")
+    ex = Executor(db, Client(), CandleStore(), Env())
+    ex.confirm_real(REAL_CONFIRMATION_PHRASE)
+    sig = {"asset": "AUDNZD_otc", "kind": "otc", "source": "pocket_option", "direction": "CALL",
+           "expiry_min": 1, "confidence": 80, "payout": 92}
+    with pytest.raises(RuntimeError, match="sans confirmation"):
+        await ex.open(mode="real", signal=sig, signal_id=None, amount=1, price_fallback=1.0)
+    assert len(db.trades()) == 1 and not ex.real_allowed()
+    with pytest.raises(PermissionError):
+        await ex.open(mode="real", signal=sig, signal_id=None, amount=1, price_fallback=1.0)
+    assert Client.sent == 1
