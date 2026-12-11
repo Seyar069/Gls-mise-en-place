@@ -253,7 +253,7 @@ class PocketOptionClient:
                 self.assets[a["symbol"]] = a
             await self._emit("assets", None)
         elif event in ("updateHistoryNewFast", "updateHistoryNew", "loadHistoryPeriod", "loadHistoryPeriodFast"):
-            self._on_history(data)
+            self._on_history(data, event)
         elif event in ("successupdateBalance", "updateBalance"):
             if isinstance(data, dict) and "balance" in data:
                 self.balance = float(data["balance"])
@@ -306,7 +306,7 @@ class PocketOptionClient:
                 return f"cours {near:g} incompatible avec le cours voisin {ref_px:g}"
         return None
 
-    def _on_history(self, data: Any) -> None:
+    def _on_history(self, data: Any, event: str = "") -> None:
         h = p.parse_history(data)
         asset, period = h["asset"], h["period"]
         requested_end = None
@@ -331,6 +331,7 @@ class PocketOptionClient:
             log.warning("Historique %s %ss ignoré : %s", asset, period, bad)
             return
         times = [c["time"] for c in h["candles"]] + [t for t, _ in h["ticks"]]
+        raw_last = max(times) if times else None
         if requested_end is not None and self.time_offset:
             # réponse à loadHistoryPeriod : TOUTES les pages sont dans l'horloge décalée du serveur
             # (observé le 11/12 : deux pages consécutives à 150 min d'écart, la 1re « dans le futur »,
@@ -348,9 +349,15 @@ class PocketOptionClient:
             h["ticks"] = [(t - shift, px) for t, px in h["ticks"]]
         times = [c["time"] for c in h["candles"]] + [t for t, _ in h["ticks"]]
         if times:
-            log.info("Historique %s %ss : %d points, du %s au %s (décalage retiré %+.0fs)", asset, period,
-                     len(times), time.strftime("%d/%m %H:%M", time.localtime(min(times))),
-                     time.strftime("%d/%m %H:%M", time.localtime(max(times))), shift)
+            hm = lambda t: time.strftime("%H:%M:%S", time.localtime(t))  # noqa: E731
+            last_px = (h["ticks"][-1][1] if h["ticks"] else h["candles"][-1]["close"]) if times else None
+            live = (self.store.last_tick.get(asset) or (None, None))[1]
+            log.info("Historique %s %ss : %d points, du %s au %s (décalage retiré %+.0fs) "
+                     "[%s, brut fin %s, demandé %s, maintenant %s, dernier cours %s, cours direct %s]",
+                     asset, period, len(times), time.strftime("%d/%m %H:%M", time.localtime(min(times))),
+                     time.strftime("%d/%m %H:%M", time.localtime(max(times))), shift, event or "?",
+                     hm(raw_last), hm(requested_end) if requested_end else "-", hm(time.time()),
+                     last_px, live)
         if h["candles"]:
             self.store.set_history(asset, period, h["candles"])
         if h["ticks"]:
