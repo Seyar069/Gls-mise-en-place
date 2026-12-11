@@ -330,8 +330,16 @@ class PocketOptionClient:
         if bad:
             log.warning("Historique %s %ss ignoré : %s", asset, period, bad)
             return
-        shift = self._history_shift([c["time"] for c in h["candles"]] + [t for t, _ in h["ticks"]],
-                                    requested_end)
+        times = [c["time"] for c in h["candles"]] + [t for t, _ in h["ticks"]]
+        if requested_end is not None and self.time_offset:
+            # réponse à loadHistoryPeriod : TOUTES les pages sont dans l'horloge décalée du serveur
+            # (observé le 11/12 : deux pages consécutives à 150 min d'écart, la 1re « dans le futur »,
+            # la 2e non ; juger chaque page à part recalait l'une et pas l'autre -> 2 h de décalage)
+            shift = float(self.time_offset)
+            if times and max(times) - shift > time.time() + 5:
+                shift = None
+        else:
+            shift = self._history_shift(times, requested_end)
         if shift is None:
             log.warning("Historique %s %ss ignoré : horodatage impossible à recaler", asset, period)
             return
@@ -429,6 +437,11 @@ class PocketOptionClient:
             pass
 
     async def _request_history(self, asset: str) -> None:
+        # le décalage horaire se déduit des premiers ticks : on les attend un peu avant l'historique
+        for _ in range(20):
+            if self._ticks_accepted:
+                break
+            await asyncio.sleep(0.5)
         for per in sorted(self.store.periods(asset)):
             await self._send(p.encode_event("changeSymbol", {"asset": asset, "period": per}))
             await self.load_history(asset, per, count=300)

@@ -199,10 +199,9 @@ def test_history_never_rewrites_live_candles():
     assert c.time_offset == -3600
     minute = int(now) // 60 * 60
     before = store.candles("GBPUSD_otc", 60).set_index("time").loc[minute].tolist()
-    # lot d'historique à l'heure exacte, terminé il y a 30 min, cours de l'époque 1.2975 :
-    # il ne doit PAS être avancé d'une heure dans les minutes en cours
-    old = [(now - 1800 - k, 1.2975) for k in range(300)]
-    assert c._history_shift([t for t, _ in old], now) == 0
+    # lot d'historique demandé, dans l'horloge du serveur, terminé il y a 30 min, cours 1.2975 :
+    # recalé avec le décalage des ticks, il ne doit PAS tomber dans les minutes en cours
+    old = [(now - 3600 - 1800 - k, 1.2975) for k in range(300)]
     idx = c._new_history_index(int(now))
     c._history_index[idx] = ("GBPUSD_otc", 3600)
     for _ in range(3):  # rechargé plusieurs fois (validations en arrière-plan)
@@ -254,3 +253,27 @@ def test_old_history_pages_accepted_despite_drift():
     c._history_index[99] = ("EURCHF_otc", 60)
     c._on_history({"index": 99, "candles": other})
     assert len(store.candles("EURCHF_otc", 60)) == 8 * 150 + 1
+
+
+def test_consecutive_history_pages_share_server_clock():
+    """Log du 11/12 22:41 : deux pages AUDCAD consécutives dans l'horloge serveur (+7200 s).
+    La 1re finissait « dans le futur » et était recalée, la 2e non : elle tombait 2 h trop tard."""
+    import time as _t
+    store = CandleStore()
+    c = PocketOptionClient(EnvSettings(ssid="S", uid=1), store)
+    store.track("AUDCAD_otc", 60)
+    now = _t.time()
+    for k in range(5):
+        c._fix_tick_time(now + 7200 + k * 0.1)
+    assert c.time_offset == 7200
+    end1 = int(now) // 60 * 60 - 3600          # page 1 : finit 1 h avant maintenant (heure réelle)
+    end2 = end1 - 149 * 60                      # page 2 : 149 min plus tôt
+    for end, px in ((end1, 0.9010), (end2, 0.9000)):
+        idx = c._new_history_index(int(end) + 7200)  # demande = fin brute, comme dans le log
+        c._history_index[idx] = ("AUDCAD_otc", 60)
+        raw = [[end + 7200 - 60 * k, px] for k in range(150)]   # horloge serveur
+        c._on_history({"index": idx, "history": raw})
+    df = store.candles("AUDCAD_otc", 60).set_index("time")
+    assert df.loc[end1, "close"] == 0.9010                 # page 1 à sa place
+    assert df.loc[end2, "close"] == 0.9000                 # page 2 à sa place, pas 2 h plus tard
+    assert df.loc[end2 + 7200, "close"] == 0.9010          # la page 1 n'a pas été écrasée
