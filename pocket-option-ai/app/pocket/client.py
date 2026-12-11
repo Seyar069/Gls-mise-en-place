@@ -332,6 +332,14 @@ class PocketOptionClient:
             return
         times = [c["time"] for c in h["candles"]] + [t for t, _ in h["ticks"]]
         raw_last = max(times) if times else None
+        if requested_end is None and raw_last and not self._ticks_accepted and event.startswith("updateHistoryNew"):
+            # l'historique envoyé avec le graphique finit « maintenant » dans l'horloge du serveur :
+            # il donne le décalage avant le premier tick (observé le 11/12 : fin brute = maintenant + 7200 s)
+            drift = raw_last - time.time()
+            cand = float(round(drift / 900) * 900)
+            if abs(drift - cand) < 120 and cand != self.time_offset:
+                log.info("Décalage horaire déduit de l'historique du graphique : %+.0fs", cand)
+                self.time_offset = cand
         if requested_end is not None and self.time_offset:
             # réponse à loadHistoryPeriod : TOUTES les pages sont dans l'horloge décalée du serveur
             # (observé le 11/12 : deux pages consécutives à 150 min d'écart, la 1re « dans le futur »,
@@ -451,6 +459,11 @@ class PocketOptionClient:
             await asyncio.sleep(0.5)
         for per in sorted(self.store.periods(asset)):
             await self._send(p.encode_event("changeSymbol", {"asset": asset, "period": per}))
+            # sans tick ni décalage connu, on attend l'historique du graphique qui donne le décalage
+            for _ in range(10):
+                if self._ticks_accepted or self.time_offset:
+                    break
+                await asyncio.sleep(0.3)
             await self.load_history(asset, per, count=300)
 
     async def load_history(self, asset: str, period: int, count: int = 300, end: int | None = None) -> None:

@@ -277,3 +277,23 @@ def test_consecutive_history_pages_share_server_clock():
     assert df.loc[end1, "close"] == 0.9010                 # page 1 à sa place
     assert df.loc[end2, "close"] == 0.9000                 # page 2 à sa place, pas 2 h plus tard
     assert df.loc[end2 + 7200, "close"] == 0.9010          # la page 1 n'a pas été écrasée
+
+
+def test_offset_learned_from_chart_history_before_first_tick():
+    """Log du 11/12 23:00:44 : aucun tick encore, l'historique du graphique finit à maintenant + 7200 s
+    et la page demandée juste après (fin brute = heure demandée) doit être recalée de 7200 s, pas de 0."""
+    import time as _t
+    store = CandleStore()
+    c = PocketOptionClient(EnvSettings(ssid="S", uid=1), store)
+    store.track("NZDJPY_otc", 60)
+    now = _t.time()
+    push = [[now + 7200 - 60 * k, 81.6] for k in range(100)]
+    c._on_history({"asset": "NZDJPY_otc", "period": 60, "history": push}, "updateHistoryNewFast")
+    assert c.time_offset == 7200
+    idx = c._new_history_index(int(now))
+    c._history_index[idx] = ("NZDJPY_otc", 60)
+    end = int(now) // 60 * 60
+    c._on_history({"index": idx, "history": [[end - 60 * k, 81.0] for k in range(150)]}, "loadHistoryPeriodFast")
+    df = store.candles("NZDJPY_otc", 60).set_index("time")
+    assert df.loc[end - 7200, "close"] == 81.0       # page demandée rangée 2 h plus tôt
+    assert df.loc[end, "close"] == 81.6              # les minutes actuelles gardent le cours actuel
