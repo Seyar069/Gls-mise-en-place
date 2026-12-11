@@ -282,12 +282,28 @@ class PocketOptionClient:
                 step = sorted(steps)[len(steps) // 2]
                 if abs(step - period) > 1:
                     return f"bougies espacées de {step:.0f}s au lieu de {period}s"
-        prices = [c["close"] for c in h["candles"]] + [px for _, px in h["ticks"]]
-        last = self.store.last_tick.get(asset)
-        if prices and last and last[1] > 0:
-            ref = sorted(prices)[len(prices) // 2]
-            if abs(ref / last[1] - 1) > 0.03:
-                return f"cours {ref:g} incompatible avec le cours actuel {last[1]:g}"
+        points = [(c["time"], c["close"]) for c in h["candles"]] + list(h["ticks"])
+        if not points:
+            return None
+        # référence : la bougie déjà connue la plus proche dans le temps (pour une page d'historique
+        # ancien, c'est la plus vieille bougie déjà reçue) ; à défaut, le dernier tick. Comparer une
+        # page d'il y a 3 jours au cours actuel rejetait de vrais historiques (l'OTC dérive de 5-8 %).
+        df = self.store.candles(asset, period)
+        ref_t, ref_px = None, None
+        if len(df):
+            lo, hi = min(t for t, _ in points), max(t for t, _ in points)
+            known = df[(df["time"] < lo - period) | (df["time"] > hi + period)]
+            if len(known):
+                i = (known["time"] - (lo + hi) / 2).abs().idxmin()
+                ref_t, ref_px = float(known.at[i, "time"]), float(known.at[i, "close"])
+        if ref_px is None:
+            last = self.store.last_tick.get(asset)
+            if last:
+                ref_t, ref_px = last
+        if ref_px and ref_px > 0:
+            near = min(points, key=lambda tp: abs(tp[0] - ref_t))[1]
+            if abs(near / ref_px - 1) > 0.03:
+                return f"cours {near:g} incompatible avec le cours voisin {ref_px:g}"
         return None
 
     def _on_history(self, data: Any) -> None:

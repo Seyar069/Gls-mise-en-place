@@ -227,3 +227,30 @@ def test_isolated_tick_in_other_clock_is_dropped():
     for _ in range(4):
         assert c._fix_tick_time(now + 3600) is None
     assert abs(c._fix_tick_time(now + 3600) - now) < 1 and c.time_offset == 3600  # confirmé
+
+
+def test_old_history_pages_accepted_despite_drift():
+    """L'OTC dérive : EURCHF valait ~0.97 il y a 3 jours et 0.909 aujourd'hui. Chaque page ancienne
+    est comparée à la bougie voisine déjà connue, pas au cours actuel."""
+    import time as _t
+    store = CandleStore(max_candles=6000)
+    c = PocketOptionClient(EnvSettings(ssid="S", uid=1), store)
+    store.track("EURCHF_otc", 60)
+    end = int(_t.time()) // 60 * 60
+    store.apply_tick("EURCHF_otc", end, 0.909)
+    price = 0.909
+    for page in range(8):  # chaque page remonte de 150 min, le cours d'alors était 1 % plus haut
+        first = end - (page + 1) * 150 * 60
+        lot = [{"time": first + k * 60, "open": price * (1 + 0.01 * (1 - k / 150)),
+                "high": 1, "low": 0, "close": price * (1 + 0.01 * (1 - k / 150))} for k in range(150)]
+        price *= 1.01
+        c._history_index[10 + page] = ("EURCHF_otc", 60)
+        c._on_history({"index": 10 + page, "candles": lot})
+    df = store.candles("EURCHF_otc", 60)
+    assert len(df) == 8 * 150 + 1 and df["close"].max() > 0.909 * 1.07
+    # une page d'une autre paire, juste avant les données connues : toujours rejetée
+    other = [{"time": end - 9 * 150 * 60 + k * 60, "open": 1.3, "high": 1.3, "low": 1.3, "close": 1.3}
+             for k in range(150)]
+    c._history_index[99] = ("EURCHF_otc", 60)
+    c._on_history({"index": 99, "candles": other})
+    assert len(store.candles("EURCHF_otc", 60)) == 8 * 150 + 1
