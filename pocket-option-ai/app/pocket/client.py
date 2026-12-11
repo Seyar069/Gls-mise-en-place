@@ -58,6 +58,9 @@ class PocketOptionClient:
         self.last_message_at: float = 0
         self.last_error: str | None = None
         self.time_offset: float = 0.0  # décalage horaire des timestamps Pocket Option (s)
+        self._ticks_accepted = 0
+        self._offset_candidate: float | None = None
+        self._offset_votes = 0
         self.subscriptions: set[str] = set()
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._task: asyncio.Task | None = None
@@ -242,7 +245,9 @@ class PocketOptionClient:
                 await self._ws.close()
         elif event == "updateStream":
             for asset, ts, price in p.parse_ticks(data):
-                self.store.apply_tick(asset, self._fix_tick_time(ts), price)
+                fixed = self._fix_tick_time(ts)
+                if fixed is not None:
+                    self.store.apply_tick(asset, fixed, price)
         elif event == "updateAssets":
             for a in p.parse_assets(data):
                 self.assets[a["symbol"]] = a
@@ -288,7 +293,10 @@ class PocketOptionClient:
     def _on_history(self, data: Any) -> None:
         h = p.parse_history(data)
         asset, period = h["asset"], h["period"]
+        requested_end = None
         if h["index"] is not None and h["index"] in self._history_index:
+            if isinstance(h["index"], int) and h["index"] // 100 > 1_000_000_000:
+                requested_end = h["index"] // 100  # l'identifiant contient l'heure demandée
             mapped = self._history_index.pop(h["index"])
             fut = self._history_waiters.pop(h["index"], None)
             if asset and asset != mapped[0]:
@@ -306,7 +314,11 @@ class PocketOptionClient:
         if bad:
             log.warning("Historique %s %ss ignoré : %s", asset, period, bad)
             return
-        shift = self._history_shift([c["time"] for c in h["candles"]] + [t for t, _ in h["ticks"]])
+        shift = self._history_shift([c["time"] for c in h["candles"]] + [t for t, _ in h["ticks"]],
+                                    requested_end)
+        if shift is None:
+            log.warning("Historique %s %ss ignoré : horodatage impossible à recaler", asset, period)
+            return
         if shift:
             h["candles"] = [{**c, "time": c["time"] - shift} for c in h["candles"]]
             h["ticks"] = [(t - shift, px) for t, px in h["ticks"]]
@@ -322,30 +334,47 @@ class PocketOptionClient:
         if period != 60 and h["ticks"]:
             self.store.history_from_ticks(asset, 60, h["ticks"])
 
-    def _fix_tick_time(self, ts: float) -> float:
+    def _fix_tick_time(self, ts: float) -> float | None:
         """Les ticks sont temps réel : un écart de plus de 10 min avec l'horloge = fuseau horaire.
-        Pocket Option décale ses timestamps selon le fuseau du profil ; on le retire (pas de 15 min)."""
+        Pocket Option décale ses timestamps selon le fuseau du profil ; on le retire (pas de 15 min).
+        Le décalage ne change qu'après 5 ticks d'affilée qui le confirment : un tick isolé dans une
+        autre horloge est écarté au lieu d'être rangé dans la mauvaise minute (mélange de flux)."""
         drift = ts - time.time()
-        if abs(drift) > 600:
-            offset = round(drift / 900) * 900
-            if offset != self.time_offset:
-                log.info("Décalage horaire Pocket Option détecté : %+.0f s (corrigé)", offset)
-                self.time_offset = offset
-        elif abs(self.time_offset) > 0 and abs(drift) < 120:
-            self.time_offset = 0.0
+        if abs(drift - self.time_offset) < 300:
+            self._offset_candidate, self._offset_votes = None, 0
+            self._ticks_accepted += 1
+            return ts - self.time_offset
+        candidate = round(drift / 900) * 900 if abs(drift) > 600 else 0.0
+        if candidate == self._offset_candidate:
+            self._offset_votes += 1
+        else:
+            self._offset_candidate, self._offset_votes = candidate, 1
+        if self._ticks_accepted and self._offset_votes < 5:
+            return None
+        log.info("Décalage horaire Pocket Option : %+.0f s (corrigé)", candidate)
+        self.time_offset = candidate
+        self._offset_candidate, self._offset_votes = None, 0
+        self._ticks_accepted += 1
         return ts - self.time_offset
 
-    def _history_shift(self, times: list[float]) -> float:
-        """Chaque lot d'historique est jugé séparément : Pocket Option envoie certains historiques
-        dans l'horloge décalée (comme les ticks) et d'autres à l'heure exacte (observé en réel)."""
+    def _history_shift(self, times: list[float], requested_end: float | None = None) -> float | None:
+        """Décalage à retirer d'un lot d'historique (ou None si aucun ne le place correctement).
+        Pocket Option envoie certains historiques dans l'horloge décalée (comme les ticks) et
+        d'autres à l'heure exacte. Un lot recalé ne peut pas finir après l'heure demandée : sinon
+        des cours anciens seraient rangés dans les minutes en cours (bougies ouvertes à un niveau
+        et fermées à un autre). Parmi les décalages possibles, on garde celui qui fait finir le lot
+        au plus près de l'heure demandée."""
         if not times:
             return 0.0
-        drift = max(times) - time.time()
-        if drift > 600:  # lot « dans le futur » : forcément décalé
-            return round(drift / 900) * 900
-        if self.time_offset and abs(drift - self.time_offset) < 1800:
-            return self.time_offset  # même décalage que les ticks (fuseau à l'ouest)
-        return 0.0
+        end = requested_end or time.time()
+        last = max(times)
+        candidates = {0.0, float(self.time_offset)}
+        if last - end > 600:  # lot « dans le futur » : forcément décalé
+            candidates.add(float(round((last - end) / 900) * 900))
+        valid = [s for s in candidates if last - s <= end + 5]
+        if not valid:
+            return None
+        return min(valid, key=lambda s: (end - (last - s), abs(s)))
 
     def _resolve_order(self, data: Any, error: Any) -> None:
         req_id = data.get("requestId") if isinstance(data, dict) else None

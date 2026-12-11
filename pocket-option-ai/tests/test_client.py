@@ -181,3 +181,49 @@ def test_history_index_unique_and_crossed_history_rejected():
     c._history_index[4] = ("AUDCAD_otc", 60)
     c._on_history({"index": 4, "candles": ok})
     assert len(store.candles("AUDCAD_otc", 60)) == 20  # dont la bougie en cours
+
+
+def test_history_never_rewrites_live_candles():
+    """Défaut du 11/12 : bougies 1 min ouvertes à un ancien cours (~1.2975) et fermées au cours réel
+    (~1.307), volume triplé. Des ticks d'historique étaient rangés dans les minutes en cours et
+    ré-additionnés à chaque rechargement d'historique."""
+    import time as _t
+    store = CandleStore()
+    c = PocketOptionClient(EnvSettings(ssid="S", uid=1), store)
+    store.track("GBPUSD_otc", 60)
+    now = _t.time()
+    # horloge Pocket Option décalée d'une heure vers l'ouest
+    for k in range(5):
+        fixed = c._fix_tick_time(now - 3600 + k * 0.1)
+        store.apply_tick("GBPUSD_otc", fixed, 1.307)
+    assert c.time_offset == -3600
+    minute = int(now) // 60 * 60
+    before = store.candles("GBPUSD_otc", 60).set_index("time").loc[minute].tolist()
+    # lot d'historique à l'heure exacte, terminé il y a 30 min, cours de l'époque 1.2975 :
+    # il ne doit PAS être avancé d'une heure dans les minutes en cours
+    old = [(now - 1800 - k, 1.2975) for k in range(300)]
+    assert c._history_shift([t for t, _ in old], now) == 0
+    idx = c._new_history_index(int(now))
+    c._history_index[idx] = ("GBPUSD_otc", 3600)
+    for _ in range(3):  # rechargé plusieurs fois (validations en arrière-plan)
+        c._on_history({"index": idx, "history": [[t, px] for t, px in old]})
+        c._history_index[idx] = ("GBPUSD_otc", 3600)
+    after = store.candles("GBPUSD_otc", 60).set_index("time").loc[minute].tolist()
+    assert after == before  # bougie en direct intacte : ni ancien cours, ni volume gonflé
+    df = store.candles("GBPUSD_otc", 60)
+    assert (df[df["time"] > now - 1700]["open"] == 1.307).all()
+    # même lot reçu deux fois : les bougies d'historique ne doublent pas de volume
+    hist = df[df["time"] <= now - 1800]
+    assert len(hist) and hist["volume"].max() <= 60
+
+
+def test_isolated_tick_in_other_clock_is_dropped():
+    import time as _t
+    c = PocketOptionClient(EnvSettings(ssid="S", uid=1), CandleStore())
+    now = _t.time()
+    assert c._fix_tick_time(now) is not None and c.time_offset == 0
+    assert c._fix_tick_time(now + 3600) is None       # tick isolé dans une autre horloge : écarté
+    assert c._fix_tick_time(now + 0.5) is not None    # le flux normal continue
+    for _ in range(4):
+        assert c._fix_tick_time(now + 3600) is None
+    assert abs(c._fix_tick_time(now + 3600) - now) < 1 and c.time_offset == 3600  # confirmé
