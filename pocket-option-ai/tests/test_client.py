@@ -147,3 +147,37 @@ async def test_history_pages_go_back_in_time(monkeypatch):
     ends = [p["time"] for p in sent]
     assert ends[0] - ends[2] == 9000 and ends[2] - ends[3] == 9000 and ends[1] == ends[2]
     assert len(store.candles("EURUSD", 60)) == 450
+
+
+def test_history_index_unique_and_crossed_history_rejected():
+    import time as _t
+    store = CandleStore()
+    c = PocketOptionClient(EnvSettings(ssid="S", uid=1), store)
+    end = int(_t.time())
+    seen = set()
+    for _ in range(300):  # beaucoup de requêtes dans la même seconde : identifiants tous différents
+        i = c._new_history_index(end)
+        assert i not in seen
+        seen.add(i)
+        c._history_index[i] = ("X", 60)
+    # cours actuel AUDCAD ~1.06 : un lot d'EURCHF (~0.91) n'est pas rangé sous AUDCAD
+    store.track("AUDCAD_otc", 60)
+    store.apply_tick("AUDCAD_otc", end, 1.06)
+    base = end // 60 * 60
+    eurchf = [{"time": base - k * 60, "open": .91, "high": .91, "low": .91, "close": .91} for k in range(20)]
+    c._history_index[1] = ("AUDCAD_otc", 60)
+    c._on_history({"index": 1, "candles": eurchf})
+    assert all(abs(x - 1.06) < 0.01 for x in store.candles("AUDCAD_otc", 60)["close"])
+    # bougies 5 min reçues pour une série 1 min : rejetées
+    five = [{"time": base - k * 300, "open": 1.06, "high": 1.06, "low": 1.06, "close": 1.06} for k in range(20)]
+    c._history_index[2] = ("AUDCAD_otc", 60)
+    c._on_history({"index": 2, "candles": five})
+    assert len(store.candles("AUDCAD_otc", 60)) == 1
+    # réponse qui annonce une autre paire que la requête : ignorée
+    c._history_index[3] = ("AUDCAD_otc", 60)
+    ok = [{"time": base - k * 60, "open": 1.06, "high": 1.06, "low": 1.06, "close": 1.06} for k in range(20)]
+    c._on_history({"index": 3, "asset": "EURCHF_otc", "candles": ok})
+    assert len(store.candles("AUDCAD_otc", 60)) == 1
+    c._history_index[4] = ("AUDCAD_otc", 60)
+    c._on_history({"index": 4, "candles": ok})
+    assert len(store.candles("AUDCAD_otc", 60)) == 20  # dont la bougie en cours

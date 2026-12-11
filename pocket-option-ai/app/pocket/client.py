@@ -260,17 +260,52 @@ class PocketOptionClient:
         elif event in ("successcloseOrder", "closeOrder"):
             await self._emit("order_closed", data)
 
+    def _new_history_index(self, end: int) -> int:
+        """Identifiant de requête unique : avant, deux requêtes dans la même seconde pouvaient
+        recevoir le même identifiant, et l'historique d'une paire était rangé sous une autre."""
+        index = end * 100 + random.randint(0, 99)
+        while index in self._history_index:
+            index += 1
+        return index
+
+    def _history_is_consistent(self, asset: str, period: int, h: dict[str, Any]) -> str | None:
+        """Raison de rejeter un lot d'historique (mauvaise paire ou mauvaise période), sinon None."""
+        times = sorted(c["time"] for c in h["candles"])
+        if len(times) >= 5:
+            steps = [b - a for a, b in zip(times, times[1:]) if b > a]
+            if steps:
+                step = sorted(steps)[len(steps) // 2]
+                if abs(step - period) > 1:
+                    return f"bougies espacées de {step:.0f}s au lieu de {period}s"
+        prices = [c["close"] for c in h["candles"]] + [px for _, px in h["ticks"]]
+        last = self.store.last_tick.get(asset)
+        if prices and last and last[1] > 0:
+            ref = sorted(prices)[len(prices) // 2]
+            if abs(ref / last[1] - 1) > 0.03:
+                return f"cours {ref:g} incompatible avec le cours actuel {last[1]:g}"
+        return None
+
     def _on_history(self, data: Any) -> None:
         h = p.parse_history(data)
         asset, period = h["asset"], h["period"]
         if h["index"] is not None and h["index"] in self._history_index:
-            asset, period = self._history_index.pop(h["index"])
+            mapped = self._history_index.pop(h["index"])
             fut = self._history_waiters.pop(h["index"], None)
+            if asset and asset != mapped[0]:
+                log.warning("Historique ignoré : réponse pour %s reçue sur la requête de %s", asset, mapped[0])
+                if fut and not fut.done():
+                    fut.set_result(0)
+                return
+            asset, period = mapped
             if fut and not fut.done():
                 fut.set_result(len(h["candles"]) + len(h["ticks"]))
         if not asset or not period:
             return
         period = int(period)
+        bad = self._history_is_consistent(asset, period, h)
+        if bad:
+            log.warning("Historique %s %ss ignoré : %s", asset, period, bad)
+            return
         shift = self._history_shift([c["time"] for c in h["candles"]] + [t for t, _ in h["ticks"]])
         if shift:
             h["candles"] = [{**c, "time": c["time"] - shift} for c in h["candles"]]
@@ -356,7 +391,7 @@ class PocketOptionClient:
     async def load_history(self, asset: str, period: int, count: int = 300, end: int | None = None) -> None:
         # loadHistoryPeriod répond à l'heure exacte : on demande en heure réelle
         end = end or int(time.time())
-        index = end * 100 + random.randint(0, 99)
+        index = self._new_history_index(end)
         self._history_index[index] = (asset, period)
         await self._send(p.encode_event("loadHistoryPeriod", {
             "asset": asset, "index": index, "time": end, "offset": period * count, "period": period,
@@ -372,7 +407,7 @@ class PocketOptionClient:
             for _ in range(pages):
                 n = 0
                 for _attempt in range(2):
-                    index = end * 100 + random.randint(0, 99)
+                    index = self._new_history_index(end)
                     fut: asyncio.Future = asyncio.get_running_loop().create_future()
                     self._history_waiters[index] = fut
                     self._history_index[index] = (asset, period)
