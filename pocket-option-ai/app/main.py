@@ -118,6 +118,44 @@ async def export_signals() -> StreamingResponse:
     return _csv(rows, "signals.csv")
 
 
+def _csv_text(rows: list[dict[str, Any]]) -> str:
+    buf = io.StringIO()
+    if rows:
+        w = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
+        w.writeheader()
+        w.writerows(rows)
+    return buf.getvalue()
+
+
+@app.get("/api/export/diagnostic.zip", dependencies=[api])
+async def export_diagnostic() -> StreamingResponse:
+    """Un seul fichier à partager pour une analyse hors ligne : trades, signaux, bougies en mémoire,
+    réglages et validations. Ne contient aucun secret (pas de SSID, pas de token)."""
+    import json
+    import time
+    import zipfile
+
+    c = core()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("trades.csv", _csv_text(c.db.trades()))
+        since = time.time() - 7 * 86400
+        z.writestr("signals.csv", _csv_text(c.db.query(
+            "SELECT id,ts,asset,kind,source,direction,expiry_min,timeframe_s,score,confidence,payout,price,"
+            "regime,aligned,reasons FROM signals WHERE ts >= ? ORDER BY ts", (since,))))
+        z.writestr("settings.json", json.dumps(c.settings.model_dump(), indent=1, default=str))
+        z.writestr("validations.json", json.dumps(clean(c._validation), indent=1, default=str))
+        z.writestr("payouts.json", json.dumps({a: v.get("payout") for a, v in c.client.assets.items()},
+                                              default=str))
+        for (asset, period) in list(c.store._data.keys()):
+            df = c.store.candles(asset, period)
+            if len(df):
+                z.writestr(f"candles/{asset}_{period}s.csv", df.to_csv(index=False))
+    name = f"diagnostic_{time.strftime('%Y%m%d_%H%M')}.zip"
+    return StreamingResponse(iter([buf.getvalue()]), media_type="application/zip",
+                             headers={"Content-Disposition": f"attachment; filename={name}"})
+
+
 @app.get("/api/performance", dependencies=[api])
 async def perf(mode: str | None = None) -> dict[str, Any]:
     return clean(core().performance(mode))
