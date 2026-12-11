@@ -180,3 +180,20 @@ async def test_order_recorded_before_send(exc, kept):
     with pytest.raises((aio.CancelledError, RuntimeError)):
         await ex.open(mode="real", signal=sig, signal_id=None, amount=1, price_fallback=1.0)
     assert len(db.trades()) == kept
+
+
+def test_safe_mode_measures_drawdown_since_real_confirmation():
+    """Une ancienne baisse de 50 % ne bloque plus le réel pour toujours : le mode safe mesure la
+    baisse depuis la dernière confirmation, à partir du plus haut atteint depuis."""
+    db = Database(":memory:")
+    rm, cfg = RiskManager(db, "UTC"), RiskSettings(safe_mode_drawdown_pct=30)
+    for k in range(8):  # pertes passées : 16 € -> 8 €
+        trade(db, "loss", -1, mode="real", ago=7200 - k * 60)
+    assert rm.status("real", 8, cfg)["safe_mode_triggered"]
+    rm.reset_drawdown("real")  # confirmation du trading réel (après un dépôt : solde 20 €)
+    assert rm.status("real", 20, cfg)["drawdown_pct"] == 0
+    time.sleep(0.01)
+    trade(db, "win", 0.9, mode="real", ago=-1)
+    trade(db, "loss", -1, mode="real", ago=-2)
+    st = rm.status("real", 19.9, cfg)
+    assert 0 < st["drawdown_pct"] < 10 and not st["safe_mode_triggered"]

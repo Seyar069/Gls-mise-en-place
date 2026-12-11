@@ -76,6 +76,11 @@ class RiskManager:
             return cfg.paper_start_balance + pnl
         return broker_balance or 0.0
 
+    def reset_drawdown(self, mode: str = "real") -> None:
+        """Le mode safe mesure la baisse DEPUIS la dernière confirmation du trading réel : sinon une
+        ancienne baisse (ou un dépôt entre-temps) le déclencherait pour toujours."""
+        self.db.set_setting(f"drawdown_since_{mode}", time.time())
+
     def status(self, mode: str, broker_balance: float | None, cfg: RiskSettings) -> dict[str, Any]:
         now = time.time()
         today = self.db.trades(since=day_start(self.tz, now), mode=mode)
@@ -99,8 +104,20 @@ class RiskManager:
             until = last_loss_at + cfg.pause_minutes * 60
             if until > now:
                 paused_until = until
-        base = cfg.paper_start_balance if mode == "paper" else max(0.0, bal - sum(t["pnl"] or 0 for t in all_mode if t["result"]))
-        dd = equity_stats(all_mode, base)["max_drawdown_pct"] if all_mode else 0.0
+        since = float(self.db.get_setting(f"drawdown_since_{mode}") or 0)
+        window = [t for t in all_mode if t["opened_at"] >= since]
+        if mode == "paper":
+            base = cfg.paper_start_balance + sum(t["pnl"] or 0 for t in all_mode if t["result"] and t["opened_at"] < since)
+        else:
+            base = max(0.0, bal - sum(t["pnl"] or 0 for t in window if t["result"]))
+        dd = 0.0
+        if window:  # baisse ACTUELLE depuis le plus haut atteint (pas le pire creux passé)
+            eq = peak = base
+            for t in window:
+                if t["result"]:
+                    eq += t["pnl"] or 0
+                    peak = max(peak, eq)
+            dd = round((peak - eq) / peak * 100, 2) if peak > 0 else 0.0
         return {
             "mode": mode, "balance": round(bal, 2), "start_of_day_balance": round(start_bal, 2),
             "pnl_today": round(pnl_today, 2), "loss_limit": round(loss_limit, 2),

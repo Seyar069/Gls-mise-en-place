@@ -190,6 +190,7 @@ class RealConfirm(BaseModel):
 async def confirm_real(body: RealConfirm) -> dict[str, Any]:
     try:
         core().executor.confirm_real(body.phrase)
+        core().risk.reset_drawdown("real")
     except PermissionError as e:
         raise HTTPException(403, str(e))
     return {"ok": True, "phrase": REAL_CONFIRMATION_PHRASE}
