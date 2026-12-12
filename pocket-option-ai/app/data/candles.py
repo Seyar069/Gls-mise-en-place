@@ -20,6 +20,10 @@ class CandleStore:
         self.last_tick: dict[str, tuple[float, float]] = {}  # asset -> (ts, price)
         # bougies construites par les ticks en direct : l'historique n'y touche jamais
         self._live: dict[tuple[str, int], set[int]] = defaultdict(set)
+        # bougies en direct commencées en cours de route (démarrage / reconnexion) :
+        # t -> instant du premier tick. Leur ouverture, haut et bas sont complétés par
+        # l'historique dès qu'il arrive (sinon l'ouverture = cours au redémarrage).
+        self._partial: dict[tuple[str, int], dict[int, float]] = defaultdict(dict)
         self._lock = threading.Lock()
 
     def track(self, asset: str, period: int) -> None:
@@ -35,10 +39,15 @@ class CandleStore:
             self._periods[asset].add(period)
             series = self._data[(asset, period)]
             live = self._live[(asset, period)]
+            partial = self._partial[(asset, period)]
             for c in candles:
                 t = int(c["time"]) // period * period
-                if t in live or t > limit:
-                    continue  # bougie vue en direct, ou historique « dans le futur » (mal décalé)
+                if t > limit:
+                    continue  # historique « dans le futur » (mal décalé)
+                if t in live:
+                    if t in partial:  # compléter le début manqué, sans toucher au direct
+                        self._complete(series, partial, t, c["open"], c["high"], c["low"])
+                    continue
                 series[t] = [c["open"], c["high"], c["low"], c["close"], float(c.get("volume", 0) or 0)]
             self._trim(series, live)
 
@@ -48,6 +57,7 @@ class CandleStore:
         et ne touche jamais une bougie construite en direct ni une minute future."""
         limit = time.time() + 5
         built: dict[int, list[float]] = {}
+        first: dict[int, float] = {}
         for ts, price in sorted(ticks):
             if ts > limit:
                 continue
@@ -55,6 +65,7 @@ class CandleStore:
             c = built.get(t)
             if c is None:
                 built[t] = [price, price, price, price, 1.0]
+                first[t] = ts
             else:
                 c[1] = max(c[1], price)
                 c[2] = min(c[2], price)
@@ -64,8 +75,12 @@ class CandleStore:
             self._periods[asset].add(period)
             series = self._data[(asset, period)]
             live = self._live[(asset, period)]
+            partial = self._partial[(asset, period)]
             for t, c in built.items():
                 old = series.get(t)
+                if t in live and t in partial and first[t] < partial[t]:
+                    self._complete(series, partial, t, c[0], c[1], c[2])
+                    continue
                 if t in live or (old is not None and old[4] > c[4]):
                     continue
                 series[t] = c
@@ -91,6 +106,11 @@ class CandleStore:
                     series[t] = [c[0], max(c[1], price), min(c[2], price), price, c[4] + 1]
                 else:
                     series[t] = [price, price, price, price, 1.0]
+                    if ts - t > 1.0:  # bougie prise en cours : début à compléter
+                        partial = self._partial[(asset, period)]
+                        for k in [k for k in partial if k < t - 50 * period]:
+                            del partial[k]  # trop ancienne : l'historique ne viendra plus
+                        partial[t] = ts
                 live.add(t)
                 self._trim(series, live)
             else:
@@ -98,6 +118,20 @@ class CandleStore:
                 c[2] = min(c[2], price)
                 c[3] = price
                 c[4] += 1
+
+    @staticmethod
+    def _complete(series: dict[int, list[float]], partial: dict[int, float], t: int,
+                  o: float, h: float, lo: float) -> None:
+        """Donne à une bougie en direct prise en cours l'ouverture/haut/bas de l'historique.
+        Garde-fou : le premier cours vu en direct doit tomber dans la plage de l'historique
+        (à 0,2 % près), sinon le lot est d'un autre instant et on n'y touche pas."""
+        c = series.get(t)
+        if c is None or not (lo * 0.998 <= c[0] <= h * 1.002):
+            return
+        c[0] = o
+        c[1] = max(c[1], h)
+        c[2] = min(c[2], lo)
+        partial.pop(t, None)
 
     def _trim(self, series: dict[int, list[float]], live: set[int] | None = None) -> None:
         if len(series) > self.max:

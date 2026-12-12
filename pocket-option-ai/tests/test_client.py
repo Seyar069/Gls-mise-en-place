@@ -316,3 +316,38 @@ async def test_order_confirmation_received_as_list():
     c._resolve_order([{"id": "abc-123", "openPrice": 1.2412, "requestId": req_id}], None)
     res = await task
     assert res.broker_id == "abc-123" and res.open_price == 1.2412
+
+
+def test_partial_live_candle_completed_by_history():
+    """Redémarrage en cours de bougie : l'ouverture vient de l'historique, le direct est gardé."""
+    import time as _t
+    from app.data.candles import CandleStore
+    st = CandleStore()
+    st.track("X_otc", 3600)
+    now = _t.time()
+    t0 = int(now) // 3600 * 3600
+    if now - t0 < 5:
+        return  # cas limite : bougie à peine commencée
+    st.apply_tick("X_otc", now, 1.2322)            # premier tick au milieu de la bougie
+    st.apply_tick("X_otc", now + 0.5, 1.2330)
+    # lot d'historique mal décalé (plage sans rapport) : ignoré
+    st.set_history("X_otc", 3600, [{"time": t0, "open": 1.50, "high": 1.51, "low": 1.49, "close": 1.50}])
+    assert st.candles("X_otc", 3600).iloc[-1].open == 1.2322
+    # bon lot : ouverture/haut/bas complétés, clôture du direct conservée
+    st.set_history("X_otc", 3600, [{"time": t0, "open": 1.2411, "high": 1.2420, "low": 1.2300, "close": 1.2321}])
+    c = st.candles("X_otc", 3600).iloc[-1]
+    assert (c.open, c.high, c.low, c.close) == (1.2411, 1.2420, 1.2300, 1.2330)
+    # une seule fois : un lot suivant ne réécrit plus
+    st.set_history("X_otc", 3600, [{"time": t0, "open": 1.0, "high": 1.3, "low": 1.0, "close": 1.2}])
+    assert st.candles("X_otc", 3600).iloc[-1].open == 1.2411
+
+
+def test_live_candle_started_on_time_is_never_rewritten():
+    import time as _t
+    from app.data.candles import CandleStore
+    st = CandleStore()
+    st.track("X_otc", 60)
+    t0 = int(_t.time()) // 60 * 60
+    st.apply_tick("X_otc", t0 + 0.2, 1.10)
+    st.set_history("X_otc", 60, [{"time": t0, "open": 1.101, "high": 1.102, "low": 1.099, "close": 1.10}])
+    assert st.candles("X_otc", 60).iloc[-1].open == 1.10
