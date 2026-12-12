@@ -158,10 +158,14 @@ async def test_unconfirmed_real_order_is_recorded_and_suspends_real():
     assert Client.sent == 1
 
 
-@pytest.mark.parametrize("exc, kept", [("cancel", 1), ("refused", 0)])
+@pytest.mark.parametrize("exc, kept", [("cancel", 1), ("refused", 0), ("notsent", 0), ("other", 1)])
 async def test_order_recorded_before_send(exc, kept):
-    """Arrêt de l'application pendant l'envoi : le trade reste inscrit ; ordre refusé : rien n'est inscrit."""
+    """Arrêt pendant l'envoi ou erreur imprévue après l'envoi : le trade reste inscrit (nuit du 11-12/12 :
+    deux trades réels absents du journal) ; refus explicite ou ordre jamais parti : rien n'est inscrit."""
     import asyncio as aio
+    from app.pocket.client import OrderNotSent, OrderRejected
+    errors = {"cancel": aio.CancelledError(), "refused": OrderRejected("failopenOrder"),
+              "notsent": OrderNotSent("non connecté"), "other": AttributeError("'list' object has no attribute 'get'")}
 
     class Env:
         allow_real = True
@@ -170,14 +174,14 @@ async def test_order_recorded_before_send(exc, kept):
         async def set_demo(self, demo): pass
         async def open_order(self, *a, **k):
             assert len(db.trades()) == 1  # déjà inscrit au moment de l'envoi
-            raise aio.CancelledError() if exc == "cancel" else RuntimeError("failopenOrder")
+            raise errors[exc]
 
     db = Database(":memory:")
     ex = Executor(db, Client(), CandleStore(), Env())
     ex.confirm_real(REAL_CONFIRMATION_PHRASE)
     sig = {"asset": "EURUSD", "kind": "real", "source": "pocket_option", "direction": "PUT",
            "expiry_min": 5, "confidence": 80, "payout": 86}
-    with pytest.raises((aio.CancelledError, RuntimeError)):
+    with pytest.raises((aio.CancelledError, RuntimeError, ConnectionError)):
         await ex.open(mode="real", signal=sig, signal_id=None, amount=1, price_fallback=1.0)
     assert len(db.trades()) == kept
 

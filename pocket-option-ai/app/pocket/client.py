@@ -32,6 +32,14 @@ log = logging.getLogger("pocket")
 EventCallback = Callable[[str, Any], Awaitable[None] | None]
 
 
+class OrderRejected(RuntimeError):
+    """Refus explicite de Pocket Option (failopenOrder) : aucun trade n'a été ouvert."""
+
+
+class OrderNotSent(ConnectionError):
+    """L'ordre n'a pas pu partir (non connecté / non authentifié) : aucun trade n'a été ouvert."""
+
+
 @dataclass
 class OrderResult:
     broker_id: str
@@ -228,7 +236,12 @@ class PocketOptionClient:
                 log.info("Événement reçu avant authentification : %s", event or "?")
         if "rder" in event or "deal" in event.lower():
             # diagnostic des ordres : nom de l'événement et champs reçus (pas de secret dans un ordre)
-            keys = sorted(data) if isinstance(data, dict) else type(data).__name__
+            if isinstance(data, dict):
+                keys = sorted(data)
+            elif isinstance(data, list) and data and isinstance(data[0], dict):
+                keys = f"list[{len(data)}] {sorted(data[0])} ex: {str(data[0])[:300]}"
+            else:
+                keys = type(data).__name__ + (f"[{len(data)}]" if isinstance(data, list) else "")
             log.info("Événement ordre : %s %s", event, keys)
         if event == "successauth":
             self.authenticated = True
@@ -422,7 +435,7 @@ class PocketOptionClient:
             fut = self._order_waiters.pop(next(iter(self._order_waiters)))
         if fut and not fut.done():
             if error is not None:
-                fut.set_exception(RuntimeError(f"Ordre refusé : {error}"))
+                fut.set_exception(OrderRejected(f"Ordre refusé : {error}"))
             else:
                 fut.set_result(data)
 
@@ -518,19 +531,26 @@ class PocketOptionClient:
         if not self.authenticated:
             await self.wait_authenticated()
         if not self.authenticated:
-            raise ConnectionError("Non authentifié sur Pocket Option")
+            raise OrderNotSent("Non authentifié sur Pocket Option")
         req_id = random.randint(10**8, 10**9)
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._order_waiters[req_id] = fut
-        await self._send(p.encode_event("openOrder", {
-            "asset": asset, "amount": round(float(amount), 2), "action": direction.lower(),
-            "isDemo": 1 if self.is_demo else 0, "requestId": req_id, "optionType": 100,
-            "time": int(expiry_s),
-        }))
+        try:
+            await self._send(p.encode_event("openOrder", {
+                "asset": asset, "amount": round(float(amount), 2), "action": direction.lower(),
+                "isDemo": 1 if self.is_demo else 0, "requestId": req_id, "optionType": 100,
+                "time": int(expiry_s),
+            }))
+        except ConnectionError as e:
+            self._order_waiters.pop(req_id, None)
+            raise OrderNotSent(str(e)) from e
         try:
             data = await asyncio.wait_for(fut, timeout)
         finally:
             self._order_waiters.pop(req_id, None)
+        if not isinstance(data, dict):  # confirmation dans un autre format : l'ordre est bien parti
+            log.warning("Confirmation d'ordre inattendue : %s", str(data)[:300])
+            return OrderResult("", None, {})
         return OrderResult(str(data.get("id", "")), _f(data.get("openPrice")), data)
 
     # ------------------------------------------------------------------- état
@@ -570,4 +590,4 @@ def parse_close_payload(data: Any) -> list[dict[str, Any]]:
     return out
 
 
-__all__ = ["PocketOptionClient", "OrderResult", "parse_close_payload"]
+__all__ = ["PocketOptionClient", "OrderResult", "OrderRejected", "OrderNotSent", "parse_close_payload"]

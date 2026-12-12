@@ -13,7 +13,7 @@ import time
 from typing import Any
 
 from .db import Database
-from .pocket.client import parse_close_payload
+from .pocket.client import OrderNotSent, OrderRejected, parse_close_payload
 
 log = logging.getLogger("trading")
 
@@ -74,20 +74,22 @@ class Executor:
                 trade["id"] = self.db.insert_trade(trade)
                 try:
                     res = await self.client.open_order(signal["asset"], signal["direction"], amount, expiry_s)
-                except (asyncio.TimeoutError, asyncio.CancelledError) as e:
+                except (OrderRejected, OrderNotSent):
+                    self.db.delete_trade(trade["id"])  # refusé par Pocket Option ou jamais parti : aucun trade
+                    raise
+                except BaseException as e:
+                    # Toute autre erreur APRÈS l'envoi : l'ordre a pu être exécuté chez Pocket Option
+                    # (nuit du 11-12/12 : deux trades réels absents du journal). On le garde inscrit.
                     if mode == "real":
                         self.real_confirmed = False
                     log.error("Ordre %s %s %s envoyé SANS confirmation de Pocket Option (trade #%s inscrit). "
                               "Vérifiez l'onglet Transactions de Pocket Option.%s", mode, signal["asset"],
                               signal["direction"], trade["id"],
                               " Trading réel suspendu : reconfirmez-le après vérification." if mode == "real" else "")
-                    if isinstance(e, asyncio.CancelledError):
+                    if not isinstance(e, Exception):
                         raise
-                    raise RuntimeError("Ordre envoyé sans confirmation de Pocket Option : vérifiez vos Transactions"
-                                       + (" (trading réel suspendu)" if mode == "real" else ""))
-                except Exception:
-                    self.db.delete_trade(trade["id"])  # refusé par Pocket Option ou non envoyé : aucun trade
-                    raise
+                    raise RuntimeError(f"Ordre envoyé sans confirmation de Pocket Option ({type(e).__name__}: {e}) : "
+                                       "vérifiez vos Transactions" + (" (trading réel suspendu)" if mode == "real" else ""))
                 trade["broker_id"] = res.broker_id
                 if res.open_price:
                     trade["entry_price"] = res.open_price
