@@ -32,9 +32,7 @@ def call(method: str, path: str, body: dict | None = None):
         return json.load(r)
 
 
-wanted = sys.argv[1:]
-if not wanted:
-    raise SystemExit("Indiquez les paires, par exemple : python tools/ajouter_paires.py CADJPY_otc EURHUF_otc")
+wanted = sys.argv[1:]  # sans paire : la liste est seulement nettoyée de ses doublons
 
 try:
     s = call("GET", "/api/settings")
@@ -43,7 +41,10 @@ except urllib.error.URLError as e:
     raise SystemExit(f"Application injoignable ({e}). Lancez d'abord : python -m app.main")
 
 by_lower = {k.lower(): k for k in assets}
-wl = list(s["trading"]["watchlist"])
+wl = list(dict.fromkeys(s["trading"]["watchlist"]))  # doublons retirés, ordre conservé
+dupes = len(wl) != len(s["trading"]["watchlist"])
+if dupes:
+    print("  doublons retirés de la liste")
 added = []
 for w in wanted:
     sym = by_lower.get(w.lower())
@@ -57,7 +58,7 @@ for w in wanted:
     added.append(sym)
     print(f"  {sym} : ajoutée (payout {assets[sym]['payout']} %)")
 
-if added:
+if added or dupes:
     s["trading"]["watchlist"] = wl
     try:
         s = call("PUT", "/api/settings", s)

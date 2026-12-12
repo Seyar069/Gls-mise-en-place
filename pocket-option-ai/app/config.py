@@ -275,6 +275,16 @@ class TradingSettings(BaseModel):
         default_factory=lambda: {"1": [60, 300], "3": [60, 300], "5": [300, 900], "15": [900, 3600]}
     )
 
+    @field_validator("watchlist")
+    @classmethod
+    def _unique_watch(cls, v: list[str]) -> list[str]:
+        out: list[str] = []
+        for a in v:  # doublons retirés (nuit du 12/12 : EURNZD_otc présent deux fois), ordre conservé
+            a = a.strip()
+            if a and a not in out:
+                out.append(a)
+        return out
+
     @field_validator("expiries")
     @classmethod
     def _valid_exp(cls, v: list[int]) -> list[int]:
