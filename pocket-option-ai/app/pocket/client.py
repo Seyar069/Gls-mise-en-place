@@ -429,6 +429,11 @@ class PocketOptionClient:
         return min(valid, key=lambda s: (end - (last - s), abs(s)))
 
     def _resolve_order(self, data: Any, error: Any) -> None:
+        if isinstance(data, list):
+            # nuit du 11-12/12 : confirmation reçue sous forme de liste ; on prend l'élément
+            # qui porte l'identifiant d'une requête en attente, sinon le premier objet
+            items = [d for d in data if isinstance(d, dict)]
+            data = next((d for d in items if d.get("requestId") in self._order_waiters), items[0] if items else data)
         req_id = data.get("requestId") if isinstance(data, dict) else None
         fut = self._order_waiters.pop(req_id, None) if req_id is not None else None
         if fut is None and self._order_waiters:  # pas d'identifiant : on résout le plus ancien

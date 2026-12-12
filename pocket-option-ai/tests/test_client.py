@@ -297,3 +297,22 @@ def test_offset_learned_from_chart_history_before_first_tick():
     df = store.candles("NZDJPY_otc", 60).set_index("time")
     assert df.loc[end - 7200, "close"] == 81.0       # page demandée rangée 2 h plus tôt
     assert df.loc[end, "close"] == 81.6              # les minutes actuelles gardent le cours actuel
+
+
+async def test_order_confirmation_received_as_list():
+    """Log du 12/12 01:14 : successopenOrder arrivé sous forme de liste -> « 'list' object has no
+    attribute 'get' » et trade effacé alors que Pocket Option l'avait exécuté."""
+    import asyncio
+    c = PocketOptionClient(EnvSettings(ssid="S", uid=1), CandleStore())
+    c.authenticated = True
+    sent = []
+
+    async def fake_send(raw):
+        sent.append(raw)
+    c._send = fake_send
+    task = asyncio.create_task(c.open_order("AUDNZD_otc", "PUT", 1, 180, timeout=2))
+    await asyncio.sleep(0.01)
+    req_id = next(iter(c._order_waiters))
+    c._resolve_order([{"id": "abc-123", "openPrice": 1.2412, "requestId": req_id}], None)
+    res = await task
+    assert res.broker_id == "abc-123" and res.open_price == 1.2412
