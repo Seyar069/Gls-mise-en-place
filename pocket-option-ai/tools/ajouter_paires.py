@@ -2,6 +2,7 @@
 
 Usage (application lancée, dans une autre session Termux) :
     python tools/ajouter_paires.py CADJPY_otc EURHUF_otc
+    python tools/ajouter_paires.py --payout 80     # toutes les paires OTC à 80 % ou plus
 
 Chaque paire est vérifiée dans la liste des actifs de Pocket Option avant l'ajout :
 une faute de frappe est signalée au lieu d'être ajoutée.
@@ -32,7 +33,16 @@ def call(method: str, path: str, body: dict | None = None):
         return json.load(r)
 
 
-wanted = sys.argv[1:]  # sans paire : la liste est seulement nettoyée de ses doublons
+args = sys.argv[1:]  # sans paire : la liste est seulement nettoyée de ses doublons
+min_pay = None
+if "--payout" in args:
+    i = args.index("--payout")
+    try:
+        min_pay = float(args[i + 1])
+    except (IndexError, ValueError):
+        raise SystemExit("Indiquez un payout après --payout, par exemple : --payout 80")
+    args = args[:i] + args[i + 2:]
+wanted = list(args)
 
 try:
     s = call("GET", "/api/settings")
@@ -41,6 +51,12 @@ except urllib.error.URLError as e:
     raise SystemExit(f"Application injoignable ({e}). Lancez d'abord : python -m app.main")
 
 by_lower = {k.lower(): k for k in assets}
+if min_pay is not None:
+    pool = sorted((a for a in assets.values() if a.get("is_otc") and a.get("payout") is not None
+                   and a["payout"] >= min_pay and a.get("po_active") is not False),
+                  key=lambda a: -a["payout"])
+    wanted += [a["symbol"] for a in pool]
+    print(f"Paires OTC à {min_pay:g} % ou plus chez Pocket Option : {len(pool)}")
 wl = list(dict.fromkeys(s["trading"]["watchlist"]))  # doublons retirés, ordre conservé
 dupes = len(wl) != len(s["trading"]["watchlist"])
 if dupes:
@@ -52,7 +68,8 @@ for w in wanted:
         print(f"  {w} : introuvable chez Pocket Option, non ajoutée")
         continue
     if sym in wl:
-        print(f"  {sym} : déjà surveillée (payout {assets[sym]['payout']} %)")
+        if min_pay is None:
+            print(f"  {sym} : déjà surveillée (payout {assets[sym]['payout']} %)")
         continue
     wl.append(sym)
     added.append(sym)
@@ -67,5 +84,7 @@ if added or dupes:
         raise SystemExit(f"Réglages refusés ({e.code}) : {msg}\n"
                          "En mode RÉEL, confirmez d'abord le trading réel dans l'application, puis relancez.")
 
-print("Paires surveillées :", ", ".join(s["trading"]["watchlist"]))
+print(f"Paires surveillées ({len(s['trading']['watchlist'])}) :", ", ".join(s["trading"]["watchlist"]))
+if len(s["trading"]["watchlist"]) > 30:
+    print("Attention : plus de 30 paires, chaque tour d'analyse et de validation sera nettement plus long.")
 print("Mode :", s["trading"]["mode"], "· auto-trade :", "oui" if s["trading"]["auto_trade"] else "non")
