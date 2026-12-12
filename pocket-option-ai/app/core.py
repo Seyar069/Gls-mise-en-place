@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 import math
 import time
@@ -184,6 +185,26 @@ class TradingApp:
             fallback_po=self.settings.trading.real_fallback_pocket_option,
         )
 
+    def _evaluate_cached(self, asset: str, expiry: int, snap: Any, prof: Any, ml_vote: float | None) -> Signal:
+        """Le signal ne dépend que des bougies CLÔTURÉES : tant qu'aucune nouvelle bougie ne s'est
+        fermée (et que les réglages n'ont pas changé), on réutilise le calcul précédent au lieu de
+        tout recalculer toutes les 15 s pour chaque paire (gain de temps sur téléphone)."""
+        def tip(df: Any) -> tuple:
+            if df is None or len(df) == 0:
+                return (0,)
+            last = df.iloc[-1]
+            return (len(df), int(last["time"]), float(last["open"]), float(last["high"]),
+                    float(last["low"]), float(last["close"]), float(df["close"].iloc[0]))
+        key = (tip(snap.df), tip(snap.higher), prof.model_dump_json(),
+               None if ml_vote is None else round(float(ml_vote), 6))
+        cache = self.__dict__.setdefault("_sig_cache", {})
+        hit = cache.get((asset, expiry))
+        if hit and hit[0] == key:
+            return copy.deepcopy(hit[1])
+        sig: Signal = evaluate(snap.df, prof, snap.higher, ml_vote)
+        cache[(asset, expiry)] = (key, copy.deepcopy(sig))
+        return sig
+
     async def analyze(self, asset: str, expiry: int) -> dict[str, Any]:
         kind = kind_of(asset)
         prof = self.settings.profile_for(kind)
@@ -192,7 +213,7 @@ class TradingApp:
         if prof.weights.get("ml", 0) > 0 and len(snap.df) >= 60:
             feats = build_features(snap.df, prof)
             ml_vote = self.ml.vote(kind, snap.timeframe_s, feats.iloc[-1])
-        sig: Signal = evaluate(snap.df, prof, snap.higher, ml_vote)
+        sig = self._evaluate_cached(asset, expiry, snap, prof, ml_vote)
         payout = self.payout_of(asset)
         po_asset = self.client.assets.get(asset)
         if snap.blocked:
