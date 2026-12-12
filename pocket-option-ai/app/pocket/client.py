@@ -262,7 +262,7 @@ class PocketOptionClient:
             self._resolve_order(data, None)
         elif event == "failopenOrder":
             self._resolve_order(data, data if isinstance(data, (dict, str)) else "refusé")
-        elif event in ("successcloseOrder", "closeOrder"):
+        elif event in ("successcloseOrder", "closeOrder", "updateClosedDeals"):
             await self._emit("order_closed", data)
 
     def _new_history_index(self, end: int) -> int:

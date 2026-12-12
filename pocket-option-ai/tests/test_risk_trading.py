@@ -197,3 +197,22 @@ def test_safe_mode_measures_drawdown_since_real_confirmation():
     trade(db, "loss", -1, mode="real", ago=-2)
     st = rm.status("real", 19.9, cfg)
     assert 0 < st["drawdown_pct"] < 10 and not st["safe_mode_triggered"]
+
+
+def test_closed_deals_list_corrects_local_estimate():
+    """Nuit du 11-12/12 : AUDNZD PUT de 00:25 compté gagné (estimation sur le prix local) alors que
+    Pocket Option l'a donné perdu. La liste updateClosedDeals doit corriger le journal."""
+    db = Database(":memory:")
+    now = time.time()
+    tid = db.insert_trade({"opened_at": now - 400, "expires_at": now - 220, "asset": "AUDNZD_otc",
+                           "kind": "otc", "source": "pocket_option", "mode": "real", "direction": "PUT",
+                           "expiry_min": 3, "amount": 1, "payout": 92, "entry_price": 1.23857,
+                           "broker_id": "d1"})
+    db.update_trade(tid, closed_at=now - 120, exit_price=1.23733, result="win", pnl=0.92)
+    ex = Executor(db, None, CandleStore(), None)
+    deals = [{"id": "d1", "profit": 0, "openPrice": 1.23857, "closePrice": 1.23901},
+             {"id": "autre", "profit": 1.92}]
+    closed = ex.on_broker_close(deals)
+    t = db.get_trade(tid)
+    assert (t["result"], t["pnl"]) == ("loss", -1.0) and closed[0]["corrected"]
+    assert ex.on_broker_close(deals) == []          # déjà juste : rien à refaire

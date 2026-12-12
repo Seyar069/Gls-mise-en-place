@@ -104,7 +104,7 @@ class Executor:
 
     # ------------------------------------------------------------ clôture
     def _settle(self, t: dict[str, Any], exit_price: float, profit: float | None = None,
-                open_price: float | None = None) -> dict[str, Any]:
+                open_price: float | None = None, write: bool = True) -> dict[str, Any]:
         entry = open_price or t["entry_price"]
         fields: dict[str, Any] = {}
         if profit is not None and t["mode"] != "paper":
@@ -130,18 +130,37 @@ class Executor:
             result, pnl = "win", round(t["amount"] * t["payout"] / 100, 2)
         else:
             result, pnl = "loss", -t["amount"]
-        fields.update({"closed_at": time.time(), "exit_price": exit_price, "result": result, "pnl": pnl})
-        self.db.update_trade(t["id"], **fields)
+        fields.update({"closed_at": t.get("closed_at") or time.time(), "exit_price": exit_price,
+                       "result": result, "pnl": pnl})
+        if write:
+            self.db.update_trade(t["id"], **fields)
         return {**t, **fields}
 
     def on_broker_close(self, data: Any) -> list[dict[str, Any]]:
+        """Résultats envoyés par Pocket Option (successcloseOrder ou liste updateClosedDeals).
+        Ils font foi : un trade déjà clôturé par estimation locale est corrigé s'il diffère."""
+        deals = parse_close_payload(data)
+        if not deals:
+            return []
         closed = []
         by_broker = {t["broker_id"]: t for t in self.db.open_trades() if t.get("broker_id")}
-        for d in parse_close_payload(data):
+        recent = {t["broker_id"]: t for t in self.db.trades(since=time.time() - 12 * 3600)
+                  if t.get("broker_id") and t.get("result") and t["mode"] != "paper"}
+        for d in deals:
             t = by_broker.get(d["id"])
             if t:
                 exit_price = d["close_price"] or self.current_price(t["asset"], t["entry_price"])
                 closed.append(self._settle(t, exit_price, d["profit"], d.get("open_price")))
+                continue
+            t = recent.get(d["id"])
+            if t and d["profit"] is not None:
+                exit_price = d["close_price"] or t.get("exit_price") or t["entry_price"]
+                new = self._settle(t, exit_price, d["profit"], d.get("open_price"), write=False)
+                if (new["result"], new["pnl"]) != (t["result"], t["pnl"]):
+                    self._settle(t, exit_price, d["profit"], d.get("open_price"))
+                    log.warning("Trade %s #%s corrigé par Pocket Option : %s %+.2f -> %s %+.2f", t["mode"], t["id"],
+                                t["result"], t["pnl"] or 0, new["result"], new["pnl"])
+                    closed.append({**new, "corrected": True})
         return closed
 
     def resolve_expired(self, price_lookup) -> list[dict[str, Any]]:
