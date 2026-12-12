@@ -100,3 +100,19 @@ async def test_stale_validation_used_at_signal_time(monkeypatch):
                         {"bars": 900, "stats": {"trades": 40, "win_rate": 60.0}})
     assert await app.validate("EURUSD_otc", 3, 86, max_age=app.VALIDATION_STALE_OK_S) is None
     assert not calls  # pas de backtest bloquant au moment du signal
+
+
+def test_active_watchlist_skips_low_payout_and_closed_pairs():
+    """Longue liste de paires : seules celles tradables maintenant sont analysées, meilleur payout d'abord."""
+    from types import SimpleNamespace
+    from app.core import TradingApp as Core
+    from app.config import Settings
+    st = Settings()
+    st.trading.watchlist = ["AUDCAD_otc", "CHFJPY_otc", "USDCHF_otc", "EURHUF_otc", "NEW_otc"]
+    st.risk.min_payout = 80
+    assets = {"AUDCAD_otc": {"payout": 88}, "CHFJPY_otc": {"payout": 70},
+              "USDCHF_otc": {"payout": 92}, "EURHUF_otc": {"payout": 92, "is_active": False}}
+    stub = SimpleNamespace(settings=st, client=SimpleNamespace(assets=assets))
+    stub.payout_of = lambda a: Core.payout_of(stub, a)
+    stub._tradable_now = lambda a: Core._tradable_now(stub, a)
+    assert Core._active_watchlist(stub) == ["USDCHF_otc", "AUDCAD_otc", "NEW_otc"]

@@ -211,10 +211,27 @@ class TradingApp:
         self.latest[f"{asset}|{expiry}"] = clean(res)
         return res
 
+    def _tradable_now(self, asset: str) -> bool:
+        """Faux si l'actif ne peut pas être tradé en ce moment (fermé, ou payout sous le minimum) :
+        on ne dépense alors ni analyse ni validation pour lui (réactivité avec une longue liste)."""
+        a = self.client.assets.get(asset)
+        if a is not None and a.get("is_active") is False:
+            return False
+        p = self.payout_of(asset)
+        return p is None or p >= self.settings.risk.min_payout
+
+    def _active_watchlist(self) -> list[str]:
+        tr = self.settings.trading
+        live = [a for a in tr.watchlist if self._tradable_now(a)]
+        return sorted(live, key=lambda a: -(self.payout_of(a) or 0))  # meilleurs payouts d'abord
+
     async def scan_once(self) -> None:
         tr = self.settings.trading
         best = []
-        for asset in list(tr.watchlist):
+        active = self._active_watchlist()
+        for key in [k for k in self.latest if k.split("|")[0] not in active]:
+            self.latest.pop(key, None)  # pas d'ancien signal affiché pour une paire mise de côté
+        for asset in active:
             for expiry in list(tr.expiries):
                 try:
                     res = await self.analyze(asset, expiry)
@@ -233,7 +250,7 @@ class TradingApp:
         # auto-trade : préparer à l'avance une validation périmée par passage (évite d'attendre le
         # backtest au moment du signal, ce qui retarderait l'entrée)
         if tr.auto_trade and self.settings.risk.validation_enabled:
-            for asset in list(tr.watchlist):
+            for asset in self._active_watchlist():
                 for expiry in list(tr.expiries):
                     v = self._validation.get(f"{asset}|{expiry}")
                     if not v or time.time() - v["ts"] > self.VALIDATION_TTL_S:
